@@ -338,7 +338,7 @@ expctl close <id>... --undo
 expctl list --all --status invalid --tsv | cut -f1 | xargs expctl close --reason "从未提交"
 ```
 
-`closed.json` 要像回执一样提交并推送；其他机器拉到它、并且装的 expctl 已经有 `close` 命令，才知道这个实验已经了结。
+`closed.json` 要像回执一样提交并推送；其他机器拉到它、并且装的 expctl 不低于 0.14.0，才知道这个实验已经了结。
 
 ## 六、请求文件参考
 
@@ -419,7 +419,7 @@ push_results = false
 - 如果上游已经有同一请求的另一次提交的回执，绝不会覆盖它，而是报告是谁提交的。
 - 日志在推送前没有人看过，作业可能打印密钥时不要打开。被 `.gitignore` 排除的文件不会推送。
 - `--no-push` 可以跳过一次；`expctl doctor` 会显示结果将推送到哪里。
-- 对方需要有推送权限，并安装支持这个设置的 expctl；旧版本会忽略它，什么也不推送。
+- 对方需要有推送权限，并安装 0.14.0 或更新的 expctl；旧版本会忽略它，什么也不推送。
 
 SLURM 节点预算按以下方式计算：`RUNNING`、`COMPLETING`、`CONFIGURING`、`SUSPENDED` 和 `RESIZING` 作业按实际节点名去重，`PENDING` 作业按 `squeue` 报告的节点数累加，再加上请求中的 `slurm.max_concurrent_nodes`（未声明时使用脚本推导出的节点数）。数组任务使用 `squeue -r` 展开，因此该检查有意偏保守。expctl 会在同一 Git checkout 内串行化预算查询和 `sbatch`，但不同 clone 或人工提交之间的硬上限仍应由 SLURM QOS/account 策略保证。`--skip-node-check` 仅适用于 SLURM，并且只应在操作者明确授权后使用。
 

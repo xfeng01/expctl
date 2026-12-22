@@ -487,7 +487,7 @@ expctl close &lt;id&gt;... --undo</code></pre>
     <p><code>close</code> 用于从未提交、已被新方案取代，或所在机器已经停用的实验。它只写入 <code>results/&lt;id&gt;/closed.json</code>，记录原因、操作者和时间，不改动请求、回执和已有证据。之后 <code>list</code> 显示 <code>closed</code>，<code>expctl</code>、<code>submit --all</code> 和 <code>collect --all</code> 不再处理它；请求本身无效时，<code>validate --all</code> 也不再报错。确知仍在排队或运行的作业必须先 <code>cancel</code>；在本机查不到状态的作业只给出警告，以你的判断为准，并且不再占用它的 worktree 路径。<code>close</code> 在 Windows 上也能用。</p>
     <p>一次了结所有无效请求：</p>
 <pre data-lang="bash"><code>expctl list --all --status invalid --tsv | cut -f1 | xargs expctl close --reason "从未提交"</code></pre>
-    <div class="note"><p><code>closed.json</code> 要像回执一样提交并推送；其他机器拉到它、并且装的 expctl 已经有 <code>close</code> 命令，才知道这个实验已经了结。</p></div>
+    <div class="note"><p><code>closed.json</code> 要像回执一样提交并推送；其他机器拉到它、并且装的 expctl 不低于 0.14.0，才知道这个实验已经了结。</p></div>
 
     <h2 id="request"><span class="num">五</span>请求文件参考</h2>
     <p>请求必须且只能包含 <code>[slurm]</code> 或 <code>[local]</code> 之一。</p>
@@ -562,7 +562,7 @@ push_results = false</code></pre>
       <li>如果上游已经有同一请求的另一次提交的回执，绝不会覆盖它，而是报告是谁提交的。</li>
       <li>日志在推送前没有人看过，作业可能打印密钥时不要打开。被 <code>.gitignore</code> 排除的文件不会推送。</li>
       <li><code>--no-push</code> 可以跳过一次；<code>expctl doctor</code> 会显示结果将推送到哪里。</li>
-      <li>对方需要有推送权限，并安装支持这个设置的 expctl；旧版本会忽略它，什么也不推送。</li>
+      <li>对方需要有推送权限，并安装 0.14.0 或更新的 expctl；旧版本会忽略它，什么也不推送。</li>
     </ul>
     <p>节点预算会统计所有占用或正在申请资源的相关状态，并加上请求中的 <code>slurm.max_concurrent_nodes</code>（未声明时为脚本推导值）。数组任务使用 <code>squeue -r</code> 展开，因此检查有意偏保守。同一 Git checkout 内的查询—提交窗口会串行化；跨 clone 和人工提交的硬上限仍需 SLURM QOS/account 保证。</p>
     <div class="warn"><p><code>--skip-node-check</code> 仅用于 SLURM，会跳过节点预算检查，只应在操作者明确授权后使用。</p></div>

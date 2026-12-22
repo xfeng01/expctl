@@ -338,7 +338,7 @@ expctl list --all --status invalid --tsv | cut -f1 |
 ```
 
 Commit `closed.json` like a receipt. Another machine knows that the experiment
-is closed only once it has the file and an expctl version that has `close`.
+is closed only once it has the file and expctl 0.14.0 or newer.
 
 `new` refuses a dirty working tree because uncommitted changes are not part of
 the pinned `HEAD`; `--allow-dirty` is an explicit override. `validate` rejects
@@ -400,7 +400,7 @@ a schedule.
 - Nobody reads the logs before they are pushed, so do not turn this on if jobs
   may print secrets. Files that `.gitignore` excludes are not pushed.
 - `--no-push` skips it once. `expctl doctor` shows where results would go.
-- The runner needs push access and a version of expctl that has this setting;
+- The runner needs push access and expctl 0.14.0 or newer;
   older ones ignore it and push nothing.
 
 #### Rows shown by `list`

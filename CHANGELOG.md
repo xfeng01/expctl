@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.14.0 — 2026-12-22
 
 - Added `expctl close <id>... --reason TEXT` for experiments that will not go
   any further: never submitted, superseded, or lost with their machine. It
