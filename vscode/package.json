@@ -1,0 +1,145 @@
+{
+  "name": "expctl",
+  "displayName": "expctl",
+  "description": "%description%",
+  "version": "0.1.0",
+  "publisher": "xfeng01",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/xfeng01/expctl.git",
+    "directory": "vscode"
+  },
+  "icon": "media/icon.png",
+  "categories": ["Data Science", "Other"],
+  "keywords": ["experiments", "slurm", "hpc", "reproducibility"],
+  "engines": { "vscode": "^1.90.0" },
+  "extensionKind": ["workspace"],
+  "extensionDependencies": ["vscode.git"],
+  "capabilities": {
+    "virtualWorkspaces": false,
+    "untrustedWorkspaces": { "supported": false }
+  },
+  "main": "./extension.js",
+  "l10n": "./l10n",
+  "activationEvents": ["workspaceContains:expctl.toml"],
+  "scripts": {
+    "check": "tsc -p jsconfig.json",
+    "test": "node --test test/model.test.js",
+    "test:vscode": "node test/launch.js",
+    "package": "npx --yes @vscode/vsce package"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "@types/vscode": "~1.90.0",
+    "typescript": "^5.0.0"
+  },
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        { "id": "expctl", "title": "%container%", "icon": "media/icon.svg" }
+      ]
+    },
+    "views": {
+      "expctl": [
+        { "id": "expctl.experiments", "name": "%view%", "when": "expctl.active" }
+      ]
+    },
+    "viewsWelcome": [
+      {
+        "view": "expctl.experiments",
+        "contents": "%welcome.missing%",
+        "when": "expctl.state == missing"
+      },
+      {
+        "view": "expctl.experiments",
+        "contents": "%welcome.failed%",
+        "when": "expctl.state == failed"
+      },
+      {
+        "view": "expctl.experiments",
+        "contents": "%welcome.empty%",
+        "when": "expctl.state == ready"
+      }
+    ],
+    "configuration": {
+      "title": "expctl",
+      "properties": {
+        "expctl.path": {
+          "type": "string",
+          "default": "expctl",
+          "scope": "machine",
+          "markdownDescription": "%config.path%"
+        },
+        "expctl.notifications": {
+          "type": "boolean",
+          "default": true,
+          "description": "%config.notifications%"
+        }
+      }
+    },
+    "commands": [
+      { "command": "expctl.refresh", "category": "expctl", "title": "%cmd.refresh%", "icon": "$(refresh)", "enablement": "expctl.active" },
+      { "command": "expctl.new", "category": "expctl", "title": "%cmd.new%", "icon": "$(add)", "enablement": "expctl.active" },
+      { "command": "expctl.pull", "category": "expctl", "title": "%cmd.pull%", "icon": "$(cloud-download)", "enablement": "expctl.active" },
+      { "command": "expctl.showOutput", "category": "expctl", "title": "%cmd.showOutput%", "enablement": "expctl.active" },
+      { "command": "expctl.open", "title": "%cmd.open%" },
+      { "command": "expctl.openRequest", "title": "%cmd.openRequest%" },
+      { "command": "expctl.share", "title": "%cmd.share%", "icon": "$(cloud-upload)" },
+      { "command": "expctl.shareAll", "title": "%cmd.shareAll%", "icon": "$(cloud-upload)" },
+      { "command": "expctl.submit", "title": "%cmd.submit%", "icon": "$(play)" },
+      { "command": "expctl.collect", "title": "%cmd.collect%", "icon": "$(inbox)" },
+      { "command": "expctl.followLogs", "title": "%cmd.followLogs%", "icon": "$(output)" },
+      { "command": "expctl.report", "title": "%cmd.report%", "icon": "$(edit)" },
+      { "command": "expctl.next", "title": "%cmd.next%", "icon": "$(terminal)" },
+      { "command": "expctl.pin", "title": "%cmd.pin%" },
+      { "command": "expctl.newFrom", "title": "%cmd.newFrom%" },
+      { "command": "expctl.rerun", "title": "%cmd.rerun%" },
+      { "command": "expctl.close", "title": "%cmd.close%" },
+      { "command": "expctl.reopen", "title": "%cmd.reopen%" },
+      { "command": "expctl.copyId", "title": "%cmd.copyId%" }
+    ],
+    "menus": {
+      "view/title": [
+        { "command": "expctl.new", "when": "view == expctl.experiments", "group": "navigation@1" },
+        { "command": "expctl.refresh", "when": "view == expctl.experiments", "group": "navigation@2" },
+        { "command": "expctl.showOutput", "when": "view == expctl.experiments", "group": "9_other" }
+      ],
+      "view/item/context": [
+        { "command": "expctl.pull", "when": "viewItem == upstream || viewItem == experiment.pull", "group": "inline" },
+        { "command": "expctl.share", "when": "viewItem == experiment.share", "group": "inline" },
+        { "command": "expctl.shareAll", "when": "viewItem == group.share", "group": "inline" },
+        { "command": "expctl.submit", "when": "viewItem == experiment.submit", "group": "inline" },
+        { "command": "expctl.followLogs", "when": "viewItem == experiment.running", "group": "inline" },
+        { "command": "expctl.collect", "when": "viewItem == experiment.collect", "group": "inline" },
+        { "command": "expctl.report", "when": "viewItem == experiment.report", "group": "inline" },
+        { "command": "expctl.next", "when": "viewItem == experiment.attention", "group": "inline" },
+
+        { "command": "expctl.openRequest", "when": "viewItem =~ /^experiment\\./", "group": "1_open" },
+        { "command": "expctl.pin", "when": "viewItem =~ /^experiment\\.(share|submit|waiting|attention)$/", "group": "2_change@1" },
+        { "command": "expctl.newFrom", "when": "viewItem =~ /^experiment\\./", "group": "2_change@2" },
+        { "command": "expctl.rerun", "when": "viewItem =~ /^experiment\\.(collect|elsewhere|report|reviewed)$/", "group": "2_change@3" },
+        { "command": "expctl.close", "when": "viewItem =~ /^experiment\\.(share|submit|waiting|collect|elsewhere|report|attention)$/", "group": "3_end@1" },
+        { "command": "expctl.reopen", "when": "viewItem == experiment.closed", "group": "3_end@2" },
+        { "command": "expctl.copyId", "when": "viewItem =~ /^experiment\\./", "group": "9_copy" }
+      ],
+      "commandPalette": [
+        { "command": "expctl.open", "when": "false" },
+        { "command": "expctl.openRequest", "when": "false" },
+        { "command": "expctl.share", "when": "false" },
+        { "command": "expctl.shareAll", "when": "false" },
+        { "command": "expctl.submit", "when": "false" },
+        { "command": "expctl.collect", "when": "false" },
+        { "command": "expctl.followLogs", "when": "false" },
+        { "command": "expctl.report", "when": "false" },
+        { "command": "expctl.next", "when": "false" },
+        { "command": "expctl.pin", "when": "false" },
+        { "command": "expctl.newFrom", "when": "false" },
+        { "command": "expctl.rerun", "when": "false" },
+        { "command": "expctl.close", "when": "false" },
+        { "command": "expctl.reopen", "when": "false" },
+        { "command": "expctl.copyId", "when": "false" }
+      ]
+    }
+  }
+}

@@ -13,3 +13,7 @@ wheels/
 .pytest_cache/
 CLAUDE.md
 .gitignore
+
+# VS Code extension
+node_modules/
+*.vsix

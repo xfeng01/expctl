@@ -5537,6 +5537,44 @@ def test_overview_tells_the_author_what_the_runner_can_see(
     assert steps()["pushed"] == ("submit", "expctl submit pushed")
 
 
+def test_overview_rows_carry_the_facts_of_the_handoff(
+    handoff: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    author, _ = handoff
+    monkeypatch.setattr(core, "_validate_request_git", lambda *args, **options: None)
+    config = load_config(author)
+
+    result = core.overview(author, config)
+    (waiting,) = result["experiments"]
+    created = int(_git(author, "log", "-1", "--format=%ct"))
+    assert dt.datetime.fromisoformat(waiting["requested_at"]).timestamp() == created
+    assert result["root"] == "expctl"
+
+    _record(
+        author,
+        EXAMPLE_ID,
+        status="collected",
+        submitted_by="george",
+        submitted_at="2026-01-01T08:00:00+00:00",
+        collection={
+            "collected_at": "2026-01-02T08:00:00+00:00",
+            "scheduler": {"state": "FAILED"},
+        },
+    )
+    (collected,) = core.overview(author, config)["experiments"]
+    assert collected["stage"] == "report"
+    assert {
+        key: collected[key]
+        for key in collected.keys() - {"id", "title", "status", "stage", "next"}
+    } == {
+        "job_id": "42",
+        "submitted_by": "george",
+        "submitted_at": "2026-01-01T08:00:00+00:00",
+        "collected_at": "2026-01-02T08:00:00+00:00",
+        "execution": "FAILED",
+    }
+
+
 def test_local_requests_wait_for_a_linux_host(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

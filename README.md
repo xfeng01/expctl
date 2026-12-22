@@ -615,6 +615,17 @@ it with SLURM manually.
   only the files `submit`, `cancel`, and `collect` record. It never forces a
   push.
 
+## VS Code
+
+The [VS Code extension](vscode/README.md) shows the overview in the side bar,
+notifies you when a job was submitted or results arrived, and commits and pushes
+requests. It lives in `vscode/` and has its own version. To install it from a
+checkout, with Node.js:
+
+```bash
+cd vscode && npm run package && code --install-extension expctl-0.1.0.vsix
+```
+
 ## Further reading
 
 The [detailed guide (Chinese)](docs/usage.zh.md) covers every request field,

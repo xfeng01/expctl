@@ -7265,6 +7265,34 @@ def _overview_step(
     return "running", shlex.join(["expctl", "status", reference, "--watch"])
 
 
+def _handoff_facts(
+    repo: Path, config: Config, experiment_id: str, creation_times: dict[str, int]
+) -> dict[str, str]:
+    """What is on record about who has an experiment, since when, and how it ended.
+
+    Unknown facts are left out.
+    """
+    path = result_dir(repo, config, experiment_id) / "receipt.json"
+    if not path.is_file():
+        if experiment_id not in creation_times:
+            return {}
+        created = dt.datetime.fromtimestamp(creation_times[experiment_id], dt.UTC)
+        return {"requested_at": created.isoformat()}
+    try:
+        receipt = _load_receipt(path)
+    except ExpctlError:
+        return {}
+    facts = {
+        "job_id": receipt.get("job_id"),
+        "submitted_by": receipt.get("submitted_by"),
+        "submitted_at": receipt.get("submitted_at"),
+        "host": receipt.get("hostname"),
+        "collected_at": _lookup(receipt, ("collection", "collected_at")),
+        "execution": _lookup(receipt, ("collection", "scheduler", "state")),
+    }
+    return {key: fact for key, fact in facts.items() if fact and isinstance(fact, str)}
+
+
 def overview(repo: Path, config: Config) -> dict[str, Any]:
     """List every experiment that is not finished yet with its next action.
 
@@ -7283,7 +7311,8 @@ def overview(repo: Path, config: Config) -> dict[str, Any]:
             repo, config, row, references[row["id"]], shared, creation_times
         )
         if step is not None:
-            experiments.append({**row, "stage": step[0], "next": step[1]})
+            facts = _handoff_facts(repo, config, row["id"], creation_times)
+            experiments.append({**row, **facts, "stage": step[0], "next": step[1]})
     experiments.sort(key=lambda row: OVERVIEW_STAGES.index(row["stage"]))
     stages = Counter(row["stage"] for row in experiments)
     batch = [
@@ -7305,6 +7334,7 @@ def overview(repo: Path, config: Config) -> dict[str, Any]:
         "total": len(rows),
         "upstream": shared.upstream,
         "behind": shared.behind,
+        "root": config.root,
     }
 
 

@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- The JSON of the bare `expctl` overview says more about each experiment, as
+  far as it is on record: `requested_at`, `job_id`, `submitted_by`,
+  `submitted_at`, `host`, `collected_at`, and `execution`, the final state of
+  the job. `root` is the directory that holds requests and results.
+- Added a VS Code extension in `vscode/`. It shows the overview in the side bar,
+  notifies about submitted jobs, results, and news on the remote, commits and
+  pushes requests, and marks what `validate` finds in a request.
+
 ## 0.14.0 — 2026-12-22
 
 - Added `expctl close <id>... --reason TEXT` for experiments that will not go
