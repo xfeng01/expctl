@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.15.0 — 2026-12-22
 
 - The JSON of the bare `expctl` overview says more about each experiment, as
   far as it is on record: `requested_at`, `job_id`, `submitted_by`,
