@@ -16,7 +16,12 @@ weaken the repository's own cluster and branch rules here.
   `expctl/templates/request.toml` with `expctl new <id>` (or copy an earlier
   request onto the current `HEAD` with `expctl new <id> --from <earlier-id>`),
   pin a full Git commit, and run `expctl validate <id>`. State the scientific question and decision rule
-  before the run. Never reuse an ID for changed settings.
+  before the run. Never reuse an ID for changed settings. If the code changes
+  before the request is submitted, commit it and run `expctl pin <id>`
+  instead of editing `code.commit` by hand.
+- To handle related requests together, give `pin`, `validate`, `submit`,
+  `status`, `collect`, or `close` several IDs or a quoted pattern such as
+  `'lr-*'`, and report the requests it says it skipped.
 - To inspect the queue, run `expctl list`, then `show` or `validate` the
   selected request. Report invalid or ambiguous requests instead of guessing.
   Bare `expctl` prints a JSON object whose `experiments` rows name each open
@@ -37,6 +42,9 @@ weaken the repository's own cluster and branch rules here.
 - To cancel, show `expctl cancel <id> --dry-run` and require explicit operator
   authorization before the real command. Record a concise `--reason`, wait
   for a terminal state, and still collect the available evidence.
+- To retire an experiment that will not go any further, propose
+  `expctl close <id> --reason "..."` and run it only when the operator agrees.
+  Report its warnings: it cannot always tell whether a job is still running.
 - To collect, run `expctl collect <id>`, or `expctl collect --all` to collect
   every finished job at once, then `expctl report <id>` to scaffold
   `expctl/results/<id>/report.md` from the request, receipt, and metrics.

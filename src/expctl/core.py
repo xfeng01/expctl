@@ -9,7 +9,8 @@ exact commit, execution backend, and entrypoint of a run. Submitting writes a
 receipt (`<root>/results/<id>/receipt.json`); collecting copies logs and
 scrapes metrics next to it. State is defined by which files exist — requests
 are never edited after submission; running one again is a new request
-(`expctl rerun` copies it under a fresh ID). `<root>` is `expctl/` unless
+(`expctl rerun` copies it under a fresh ID), and `expctl close` ends one that
+will not go further by writing `closed.json`. `<root>` is `expctl/` unless
 `expctl.toml` says otherwise; that file also holds the per-repository policy
 (SLURM constraints, shared runtime directories, and worktree location).
 """
@@ -74,6 +75,12 @@ SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9.][A-Za-z0-9._-]*$")
 RERUN_SUFFIX_RE = re.compile(r"-r\d+$")
 # The top-level `id = "..."` line of a request file, as `rerun` rewrites it.
 ID_LINE_RE = re.compile(r"""^(\s*)id\s*=\s*(['"])[^'"]*\2\s*(#.*)?$""")
+# The `commit = "..."` and `branch = "..."` lines of [code], as `pin` rewrites
+# them; an indent and a trailing comment are kept.
+PIN_LINE_RE = re.compile(
+    r"""^(\s*(commit|branch)\s*=\s*)(?:"[^"\\]*"|'[^']*')(\s*(?:#.*)?)$"""
+)
+SECTION_LINE_RE = re.compile(r"^\s*\[([^]]+)]\s*(?:#.*)?$")
 # Matches "name: value", "name = value", and column-aligned "name   value"
 # lines, so both dedicated machine-readable blocks and plain metric dumps work.
 METRIC_LINE_RE = re.compile(
@@ -112,6 +119,12 @@ create_missing = ["runs", "logs"]
 [worktree]
 # Where detached experiment worktrees are created, relative to the repo root.
 root = ".."
+
+[report]
+# Whether a collected experiment still needs results/<id>/report.md. Set this
+# to false when conclusions are recorded elsewhere, so that a bare `expctl`
+# counts a collected experiment as finished.
+required = true
 """
 
 STARTER_TEMPLATE = """\
@@ -324,6 +337,7 @@ class Config:
     create_missing: tuple[str, ...]
     worktree_root: str
     list_limit: int | None = None
+    report_required: bool = True
 
 
 def _run(
@@ -545,7 +559,7 @@ def load_config(repo: Path) -> Config:
         raise ExpctlError(f"{CONFIG_NAME} version must be 1")
 
     tables: dict[str, dict[str, Any]] = {}
-    for name in ("paths", "display", "scheduler", "runtime", "worktree"):
+    for name in ("paths", "display", "scheduler", "runtime", "worktree", "report"):
         table = data.get(name, {})
         if not isinstance(table, dict):
             raise ExpctlError(f"[{name}] in {CONFIG_NAME} must be a table")
@@ -595,6 +609,10 @@ def load_config(repo: Path) -> Config:
     )
     _required_sbatch_options(required_script_lines)
 
+    report_required = tables["report"].get("required", True)
+    if not isinstance(report_required, bool):
+        raise ExpctlError("report.required must be true or false")
+
     return Config(
         root=data_root,
         required_script_lines=required_script_lines,
@@ -603,6 +621,7 @@ def load_config(repo: Path) -> Config:
         create_missing=create_missing,
         worktree_root=root,
         list_limit=list_limit,
+        report_required=report_required,
     )
 
 
@@ -636,7 +655,38 @@ def result_dir(repo: Path, config: Config, experiment_id: str) -> Path:
     return repo / config.root / "results" / experiment_id
 
 
-def resolve_experiment_id(repo: Path, config: Config, reference: str) -> str:
+def closure_path(repo: Path, config: Config, experiment_id: str) -> Path:
+    return result_dir(repo, config, experiment_id) / "closed.json"
+
+
+def _load_closure(
+    repo: Path, config: Config, experiment_id: str
+) -> dict[str, Any] | None:
+    """The record `close` wrote, or None when the experiment is not closed.
+
+    The file's existence is what closes an experiment, so a record that cannot
+    be read still counts and only loses its details.
+    """
+    path = closure_path(repo, config, experiment_id)
+    if not path.is_file():
+        return None
+    try:
+        return _load_json_object(path, "closure record")
+    except ExpctlError:
+        return {}
+
+
+def _existing_request_ids(repo: Path, config: Config) -> list[str]:
+    return sorted(
+        path.stem
+        for path in (repo / config.root / "requests").glob("*.toml")
+        if ID_RE.fullmatch(path.stem)
+    )
+
+
+def resolve_experiment_id(
+    repo: Path, config: Config, reference: str, *, suggest_pattern: bool = False
+) -> str:
     """Expand a command-line reference to the ID of one existing request.
 
     An ID with a request file is returned as is, and `@` names the newest
@@ -646,11 +696,7 @@ def resolve_experiment_id(repo: Path, config: Config, reference: str) -> str:
     """
     if ID_RE.fullmatch(reference) and request_path(repo, config, reference).is_file():
         return reference
-    ids = sorted(
-        path.stem
-        for path in (repo / config.root / "requests").glob("*.toml")
-        if ID_RE.fullmatch(path.stem)
-    )
+    ids = _existing_request_ids(repo, config)
     if reference == "@":
         if not ids:
             raise ExpctlError("no experiment requests yet; `@` names the newest one")
@@ -678,7 +724,89 @@ def resolve_experiment_id(repo: Path, config: Config, reference: str) -> str:
     raise ExpctlError(
         f"{reference!r} matches {len(matches)} requests: {shown}; "
         "use more of the ID to pick one"
+        + (f", or '*{reference}*' to take them all" if suggest_pattern else "")
     )
+
+
+def _is_pattern(reference: str) -> bool:
+    return any(character in reference for character in "*?[")
+
+
+# What a pattern leaves out for each command, as told to the user. A command
+# missing here takes every request the pattern matches.
+PATTERN_SKIPS = {
+    "submit": "not waiting to be submitted",
+    "pin": "not waiting to be submitted",
+    "collect": "with nothing to collect",
+    "close": "already finished",
+    "reopen": "not closed",
+}
+
+
+def _pattern_applies(
+    repo: Path, config: Config, command: str, experiment_id: str
+) -> bool:
+    if command in {"submit", "pin"}:
+        return _awaits_submission(repo, config, experiment_id)
+    if command == "collect":
+        return _awaits_collection(repo, config, experiment_id)
+    if command == "close":
+        status = _stored_request_state(repo, config, experiment_id)["status"]
+        return not _is_finished(config, status)
+    if command == "reopen":
+        return closure_path(repo, config, experiment_id).is_file()
+    return True
+
+
+def select_experiment_ids(
+    repo: Path, config: Config, references: list[str], *, command: str
+) -> tuple[list[str], list[str]]:
+    """Expand command-line references to request IDs, with notes about it.
+
+    A reference with `*`, `?`, or `[` is a pattern for the whole ID or for its
+    short name. It selects, oldest first, only the matching requests `command`
+    can act on, so `collect 'lr-*'` can be repeated until every job is in. A
+    request that is named explicitly is always selected, and the command then
+    reports why it cannot handle it. The order of the references is kept, and
+    a request is selected once.
+    """
+    selected: dict[str, None] = {}
+    notes: list[str] = []
+    ids: list[str] | None = None
+    for reference in references:
+        if not _is_pattern(reference):
+            resolved = resolve_experiment_id(
+                repo, config, reference, suggest_pattern=True
+            )
+            if resolved != reference:
+                notes.append(f"{reference} -> {resolved}")
+            selected.setdefault(resolved)
+            continue
+        if ids is None:
+            ids = _existing_request_ids(repo, config)
+        pattern = reference.casefold()
+        matches = [
+            experiment_id
+            for experiment_id in ids
+            if fnmatch.fnmatchcase(experiment_id, pattern)
+            or fnmatch.fnmatchcase(experiment_id.split("-", 1)[1], pattern)
+        ]
+        if not matches:
+            raise ExpctlError(f"no experiment request matches {reference!r}")
+        applicable = [
+            experiment_id
+            for experiment_id in matches
+            if _pattern_applies(repo, config, command, experiment_id)
+        ]
+        selected.update(dict.fromkeys(applicable))
+        skipped = sorted(set(matches) - set(applicable))
+        count = len(applicable)
+        note = f"{reference} -> {count} request{'s' if count != 1 else ''}"
+        if skipped:
+            shown = ", ".join(skipped[:10]) + (", ..." if len(skipped) > 10 else "")
+            note += f"; skipped {len(skipped)} {PATTERN_SKIPS[command]}: {shown}"
+        notes.append(note)
+    return list(selected), notes
 
 
 def _table(data: dict[str, Any], key: str) -> dict[str, Any]:
@@ -1362,30 +1490,40 @@ def _prefill_git_caches(
             script_cache[key] = (verified_nodes, envelope_error, None)
 
 
-def validate_requests(repo: Path, config: Config) -> dict[str, Any]:
-    """Validate every request file, oldest ID first, collecting each failure.
+def validate_requests(
+    repo: Path, config: Config, experiment_ids: list[str] | None = None
+) -> dict[str, Any]:
+    """Validate request files, by default all of them, collecting each failure.
 
     Pinned commits and scripts are verified with the same batched Git queries
     `list` uses, so checking a whole repository stays cheap. A request that
     already has a receipt is only parsed: it can never be submitted again, so
     its pinned script is not held to the current policy and it is reported
-    under ``submitted`` rather than ``valid`` or ``invalid``.
+    under ``submitted`` rather than ``valid`` or ``invalid``. A closed request
+    is not even parsed and is reported under ``closed``.
     """
-    requests_dir = repo / config.root / "requests"
-    checked = sorted(path.stem for path in requests_dir.glob("*.toml"))
+    if experiment_ids is None:
+        requests_dir = repo / config.root / "requests"
+        checked = sorted(path.stem for path in requests_dir.glob("*.toml"))
+    else:
+        checked = list(experiment_ids)
     loaded: list[tuple[str, dict[str, Any]]] = []
     failures: dict[str, str] = {}
     submitted: list[str] = []
+    closed: list[str] = []
     for experiment_id in checked:
+        if closure_path(repo, config, experiment_id).is_file():
+            closed.append(experiment_id)
+            continue
         try:
             data, _ = load_request(repo, config, experiment_id, check_git=False)
         except ExpctlError as exc:
             failures[experiment_id] = str(exc)
         else:
-            if _has_receipt(repo, config, experiment_id):
-                submitted.append(experiment_id)
-            else:
+            if _awaits_submission(repo, config, experiment_id):
                 loaded.append((experiment_id, data))
+            else:
+                submitted.append(experiment_id)
 
     commit_cache: dict[str, str | None] = {}
     script_cache: dict[tuple[str, str, str], _ScriptCacheEntry] = {}
@@ -1425,6 +1563,7 @@ def validate_requests(repo: Path, config: Config) -> dict[str, Any]:
             if experiment_id in failures
         ],
         "submitted": submitted,
+        "closed": closed,
     }
 
 
@@ -1489,7 +1628,7 @@ def _render_new_request(
     for line in template.splitlines(keepends=True):
         body = line.rstrip("\r\n")
         newline = line[len(body) :]
-        section_match = re.match(r"^\s*\[([^]]+)]\s*(?:#.*)?$", body)
+        section_match = SECTION_LINE_RE.match(body)
         if section_match:
             section = section_match.group(1).strip()
             output.append(line)
@@ -1529,6 +1668,27 @@ def _without_rerun_provenance(source: str) -> str:
     return "".join(output)
 
 
+def _refuse_uncommitted(uncommitted: list[str]) -> None:
+    preview = "\n  - ".join(uncommitted[:10])
+    suffix = "\n  - ..." if len(uncommitted) > 10 else ""
+    raise ExpctlError(
+        "uncommitted changes are not included in the pinned HEAD commit:\n"
+        f"  - {preview}{suffix}\n"
+        "commit or stash them first, or rerun with --allow-dirty"
+    )
+
+
+def _head_commit(repo: Path) -> tuple[str, str | None]:
+    """The HEAD commit and its branch, or None for a detached HEAD."""
+    commit = _git_text(repo, "rev-parse", "HEAD").strip()
+    if not COMMIT_RE.fullmatch(commit):
+        raise ExpctlError(f"Git returned an invalid HEAD commit: {commit!r}")
+    branch = _run(
+        ["git", "symbolic-ref", "--quiet", "--short", "HEAD"], cwd=repo, check=False
+    )
+    return commit, branch.stdout.strip() or None
+
+
 def new_request(
     repo: Path,
     config: Config,
@@ -1550,13 +1710,7 @@ def new_request(
         raise ExpctlError(f"request already exists: {destination}")
     uncommitted = _uncommitted_changes(repo)
     if uncommitted and not allow_dirty:
-        preview = "\n  - ".join(uncommitted[:10])
-        suffix = "\n  - ..." if len(uncommitted) > 10 else ""
-        raise ExpctlError(
-            "uncommitted changes are not included in the pinned HEAD commit:\n"
-            f"  - {preview}{suffix}\n"
-            "commit or stash them first, or rerun with --allow-dirty"
-        )
+        _refuse_uncommitted(uncommitted)
     if source_id is not None:
         _, source_path = load_request(
             repo, config, source_id, check_git=False, check_placeholders=False
@@ -1575,15 +1729,8 @@ def new_request(
                 f"could not read request template at {template_path}; run `expctl init`: {exc}"
             ) from exc
 
-    commit = _git_text(repo, "rev-parse", "HEAD").strip()
-    if not COMMIT_RE.fullmatch(commit):
-        raise ExpctlError(f"Git returned an invalid HEAD commit: {commit!r}")
-    branch_result = _run(
-        ["git", "symbolic-ref", "--quiet", "--short", "HEAD"],
-        cwd=repo,
-        check=False,
-    )
-    branch = branch_result.stdout.strip() or "detached-head"
+    commit, current_branch = _head_commit(repo)
+    branch = current_branch or "detached-head"
     worktree = _new_worktree_name(repo, experiment_id)
     content = _render_new_request(
         template,
@@ -1612,6 +1759,117 @@ def new_request(
     if source_id is not None:
         result["copied_from"] = source_id
     return result
+
+
+def _render_pinned_request(source: str, values: dict[str, str]) -> str:
+    """Replace the [code] commit and branch, keeping every other byte."""
+    output: list[str] = []
+    section = ""
+    for line in source.splitlines(keepends=True):
+        body = line.rstrip("\r\n")
+        newline = line[len(body) :]
+        if section_match := SECTION_LINE_RE.match(body):
+            section = section_match.group(1).strip()
+        elif section == "code" and (pinned := PIN_LINE_RE.match(body)):
+            key = pinned.group(2)
+            if key in values:
+                value = json.dumps(values[key], ensure_ascii=False)
+                body = f"{pinned.group(1)}{value}{pinned.group(3)}"
+        output.append(body + newline)
+    return "".join(output)
+
+
+def _pin_request(
+    repo: Path, config: Config, experiment_id: str, values: dict[str, str]
+) -> dict[str, Any]:
+    path = request_path(repo, config, experiment_id)
+    if not path.is_file():
+        raise ExpctlError(f"request not found: {path}")
+    if _has_receipt(repo, config, experiment_id):
+        raise ExpctlError(
+            f"{experiment_id} was already submitted, so its request must not "
+            "change; to run the same settings on the current HEAD: "
+            f"expctl new <name> --from {experiment_id}"
+        )
+    _refuse_finished_request(repo, config, experiment_id)
+    try:
+        with path.open(encoding="utf-8", newline="") as handle:  # keep CRLF as is
+            source = handle.read()
+        before = tomllib.loads(source)
+    except (OSError, UnicodeError) as exc:
+        raise ExpctlError(f"could not read request {path}: {exc}") from exc
+    except tomllib.TOMLDecodeError as exc:
+        raise ExpctlError(f"invalid TOML in {path}: {exc}") from exc
+    code = _table(before, "code")
+    content = _render_pinned_request(source, values)
+    after = tomllib.loads(content)
+    # The edit works on lines, so make sure it changed what it should and
+    # nothing else, such as text inside a multi-line string.
+    if after != {**before, "code": {**code, **values}}:
+        raise ExpctlError(
+            f"could not find plain `commit` and `branch` lines under [code] in "
+            f"{path}; edit it by hand"
+        )
+    validate_request(
+        after,
+        path=path,
+        repo=repo,
+        config=config,
+        check_git=False,
+        check_placeholders=False,
+    )
+    if content != source:
+        _atomic_write_text(path, content)
+    return {
+        "experiment_id": experiment_id,
+        "path": str(path.relative_to(repo)).replace("\\", "/"),
+        "previous_commit": code.get("commit"),
+        "changed": content != source,
+    }
+
+
+def pin_requests(
+    repo: Path,
+    config: Config,
+    experiment_ids: list[str],
+    *,
+    allow_dirty: bool = False,
+) -> dict[str, Any]:
+    """Move requests that were never submitted to the current HEAD.
+
+    Only `code.commit` and `code.branch` change; a detached HEAD leaves the
+    branch as it is. Edited request files do not count as uncommitted changes:
+    `submit` reads them from this checkout, not from the pinned commit. Each
+    request is handled on its own, and failures are reported in the result.
+    """
+    requests_prefix = f"{PurePosixPath(config.root) / 'requests'}/"
+    uncommitted = [
+        line
+        for line in _uncommitted_changes(repo)
+        if not all(
+            name.strip('"').startswith(requests_prefix)
+            for name in line[3:].split(" -> ")
+        )
+    ]
+    if experiment_ids and uncommitted and not allow_dirty:
+        _refuse_uncommitted(uncommitted)
+    commit, branch = _head_commit(repo)
+    values = {"commit": commit} | ({"branch": branch} if branch else {})
+    pinned: list[dict[str, Any]] = []
+    failed: list[dict[str, str]] = []
+    for experiment_id in experiment_ids:
+        try:
+            pinned.append(_pin_request(repo, config, experiment_id, values))
+        except ExpctlError as exc:
+            failed.append({"experiment_id": experiment_id, "error": str(exc)})
+    return {
+        "commit": commit,
+        "branch": branch,
+        "requested": experiment_ids,
+        "pinned": pinned,
+        "failed": failed,
+        "uncommitted_changes": uncommitted,
+    }
 
 
 def _doctor_entry(
@@ -2087,8 +2345,14 @@ def _check_worktree_available(
         if not same_worktree:
             continue
         other_id = other.get("experiment_id", other_path.parent.name)
+        # Closing an experiment says that its job is over. A job that can be
+        # checked from here still has to be finished, but one that cannot no
+        # longer holds the worktree.
+        closed = closure_path(repo, config, other_path.parent.name).is_file()
         job_id = other.get("job_id")
         if not isinstance(job_id, str) or not job_id:
+            if closed:
+                continue
             raise ExpctlError(
                 f"worktree {worktree} is claimed by {other_id} with an "
                 f"unconfirmed submission ({other.get('status', 'invalid')})"
@@ -2096,6 +2360,8 @@ def _check_worktree_available(
         backend = _receipt_backend(other)
         if backend == "local":
             if host_error := _local_host_error(other):
+                if closed:
+                    continue
                 raise ExpctlError(
                     f"worktree {worktree} is claimed by {other_id}: {host_error}"
                 )
@@ -2103,7 +2369,12 @@ def _check_worktree_available(
                 other, other_path.parent / "local-status.json"
             )
         else:
-            active = bool(_queue_status(repo, job_id))
+            try:
+                active = bool(_queue_status(repo, job_id))
+            except ExpctlError:
+                if closed:
+                    continue
+                raise
         if active:
             raise ExpctlError(
                 f"worktree {worktree} is still used by {other_id} (job {job_id})"
@@ -3008,6 +3279,7 @@ def submit_request(
             f"({_receipt_summary(repo, receipt_path)}). A request is submitted "
             f"once; to run it again: expctl rerun {experiment_id}"
         )
+    _refuse_finished_request(repo, config, experiment_id)
 
     request_backend, execution = _execution_table(request)
     if backend == "slurm" and request_backend == "local":
@@ -3298,12 +3570,12 @@ def submit_request(
 
 
 def requested_experiment_ids(repo: Path, config: Config) -> list[str]:
-    """IDs of requests that have no receipt yet, oldest ID first."""
+    """IDs of requests still waiting to be submitted, oldest ID first."""
     requests_dir = repo / config.root / "requests"
     return sorted(
         path.stem
         for path in requests_dir.glob("*.toml")
-        if not (result_dir(repo, config, path.stem) / "receipt.json").is_file()
+        if _awaits_submission(repo, config, path.stem)
     )
 
 
@@ -3316,15 +3588,21 @@ def submit_requested(
     worktree_root: Path | None,
     backend: str | None = None,
     allow_login_node: bool = False,
+    experiment_ids: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Submit every request without a receipt, continuing past failures.
+    """Submit several requests, continuing past failures.
 
-    Requests are handled oldest first. Each one is validated and submitted on
+    These are `experiment_ids` in the given order, or by default every request
+    waiting to be submitted, oldest first. Each one is validated and submitted on
     its own, so an invalid request, an exhausted node budget, or a busy GPU
     only skips that request; the others still run. Failures are reported in
     the result.
     """
-    requested = requested_experiment_ids(repo, config)
+    requested = (
+        requested_experiment_ids(repo, config)
+        if experiment_ids is None
+        else experiment_ids
+    )
     results: list[dict[str, Any]] = []
     failed: list[dict[str, str]] = []
     for experiment_id in requested:
@@ -3383,9 +3661,22 @@ def _queue_status(repo: Path, job_id: str) -> list[dict[str, str]]:
 
 
 def status_request(repo: Path, config: Config, experiment_id: str) -> dict[str, Any]:
+    payload = _submission_status(repo, config, experiment_id)
+    closure = _load_closure(repo, config, experiment_id)
+    if closure is not None:
+        payload["closed"] = {
+            key: closure.get(key) for key in ("closed_at", "closed_by", "reason")
+        }
+    return payload
+
+
+def _submission_status(
+    repo: Path, config: Config, experiment_id: str
+) -> dict[str, Any]:
     request_path(repo, config, experiment_id)  # Validate before using the ID as a path.
     receipt_path = result_dir(repo, config, experiment_id) / "receipt.json"
     if not receipt_path.is_file():
+        _refuse_finished_request(repo, config, experiment_id)
         raise ExpctlError(f"not submitted yet: no receipt at {receipt_path}")
     receipt = _load_receipt(receipt_path)
     backend = _receipt_backend(receipt)
@@ -3476,8 +3767,12 @@ def _status_state(result: dict[str, Any]) -> str:
     receipt_status = str(result.get("receipt_status", "invalid"))
     counts = result.get("queue_counts", {})
     accounting = result.get("accounting", {})
+    if receipt_status == "collected" and result.get("report"):
+        return "REVIEWED"
+    if "closed" in result:
+        return "CLOSED"
     if receipt_status == "collected":
-        return "REVIEWED" if result.get("report") else "COLLECTED"
+        return "COLLECTED"
     if result.get("in_queue"):
         return next(iter(counts)) if len(counts) == 1 else "MIXED"
     if isinstance(accounting, dict) and accounting.get("state"):
@@ -3487,6 +3782,8 @@ def _status_state(result: dict[str, Any]) -> str:
 
 def _status_is_terminal(result: dict[str, Any]) -> bool:
     if not result.get("job_id") or result.get("receipt_status") == "collected":
+        return True
+    if "closed" in result:
         return True
     if result.get("in_queue"):
         return False
@@ -3943,7 +4240,11 @@ def _other_uncollected_worktree_claims(
             operation="clean worktree",
         )
         same_worktree = other_worktree == worktree.resolve()
-        if same_worktree and other.get("status") != "collected":
+        if (
+            same_worktree
+            and other.get("status") != "collected"
+            and not closure_path(repo, config, other_id).is_file()
+        ):
             claims.append(other_id)
     return sorted(claims)
 
@@ -4267,6 +4568,8 @@ def collect_request(
                 f"results for {experiment_id} have already been collected; "
                 "existing evidence will not be overwritten"
             )
+        if closure_path(repo, config, experiment_id).is_file():
+            _refuse_finished_request(repo, config, experiment_id)
 
         request_sha256 = receipt.get("request_sha256")
         if request_sha256 != _request_hash(path):
@@ -4424,25 +4727,30 @@ def collect_request(
             shutil.rmtree(staging, ignore_errors=True)
 
 
-def uncollected_experiment_ids(repo: Path, config: Config) -> list[str]:
-    """IDs of requests with a receipt that is not collected yet, oldest ID first.
+def _awaits_collection(repo: Path, config: Config, experiment_id: str) -> bool:
+    """Whether a request was submitted and is neither collected nor closed.
 
-    A receipt that cannot be read is included so that `collect` reports why.
+    A receipt that cannot be read counts, so that `collect` reports why.
     """
+    if closure_path(repo, config, experiment_id).is_file():
+        return False
+    receipt_path = result_dir(repo, config, experiment_id) / "receipt.json"
+    if not receipt_path.is_file():
+        return False
+    try:
+        return _load_receipt(receipt_path).get("status") != "collected"
+    except ExpctlError:
+        return True
+
+
+def uncollected_experiment_ids(repo: Path, config: Config) -> list[str]:
+    """IDs of submitted requests still to be collected, oldest ID first."""
     requests_dir = repo / config.root / "requests"
-    uncollected: list[str] = []
-    for path in sorted(requests_dir.glob("*.toml")):
-        receipt_path = result_dir(repo, config, path.stem) / "receipt.json"
-        if not receipt_path.is_file():
-            continue
-        try:
-            receipt = _load_receipt(receipt_path)
-        except ExpctlError:
-            uncollected.append(path.stem)
-            continue
-        if receipt.get("status") != "collected":
-            uncollected.append(path.stem)
-    return uncollected
+    return [
+        path.stem
+        for path in sorted(requests_dir.glob("*.toml"))
+        if _awaits_collection(repo, config, path.stem)
+    ]
 
 
 def collect_submitted(
@@ -4450,16 +4758,22 @@ def collect_submitted(
     config: Config,
     *,
     worktree_root: Path | None,
+    experiment_ids: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Collect every submitted request that is not collected yet.
+    """Collect several submitted requests, continuing past failures.
 
-    Requests are handled oldest first and each one on its own, so a problem
+    These are `experiment_ids` in the given order, or by default every request
+    still to be collected, oldest first. Each is handled on its own, so a problem
     with one request only skips that request. A job that is still queued or
     running is reported as pending rather than as a failure, so the command
     can be repeated until every job has finished; other errors are reported
     in the result.
     """
-    uncollected = uncollected_experiment_ids(repo, config)
+    uncollected = (
+        uncollected_experiment_ids(repo, config)
+        if experiment_ids is None
+        else experiment_ids
+    )
     results: list[dict[str, Any]] = []
     pending: list[dict[str, str]] = []
     failed: list[dict[str, str]] = []
@@ -4716,15 +5030,17 @@ def rerun_request(
     """
     _, path = load_request(repo, config, experiment_id, check_git=False)
     receipt_path = result_dir(repo, config, experiment_id) / "receipt.json"
-    if not receipt_path.is_file():
+    if receipt_path.is_file():
+        receipt = _load_receipt(receipt_path)
+        if not isinstance(receipt.get("job_id"), str) or not receipt["job_id"]:
+            raise ExpctlError(
+                f"nothing to rerun safely: {experiment_id} has no confirmed job ID "
+                f"(receipt status: {receipt.get('status', 'invalid')})"
+            )
+    elif not report_path(repo, config, experiment_id).is_file():
+        # A report without a receipt means the experiment ran without expctl.
         raise ExpctlError(
             f"nothing to rerun: {experiment_id} has no receipt; submit it instead"
-        )
-    receipt = _load_receipt(receipt_path)
-    if not isinstance(receipt.get("job_id"), str) or not receipt["job_id"]:
-        raise ExpctlError(
-            f"nothing to rerun safely: {experiment_id} has no confirmed job ID "
-            f"(receipt status: {receipt.get('status', 'invalid')})"
         )
     new_id = (
         _next_rerun_id(repo, config, experiment_id)
@@ -4777,6 +5093,110 @@ def rerun_request(
         "commit": request["code"]["commit"],
         "worktree": request["code"]["worktree"],
     }
+
+
+def _close_request(
+    repo: Path, config: Config, experiment_id: str, *, reason: str
+) -> dict[str, Any]:
+    path = request_path(repo, config, experiment_id)
+    if not path.is_file():
+        raise ExpctlError(f"request not found: {path}")
+    status = str(_stored_request_state(repo, config, experiment_id)["status"])
+    if status in {"closed", "reviewed"}:
+        raise ExpctlError(f"{experiment_id} is already {status}")
+    warning = None
+    if status == "invalid":
+        warning = "its receipt cannot be read, so a job may still be running"
+    elif status not in {"requested", "collected"}:
+        live = status_request(repo, config, experiment_id)
+        status = _status_state(live)
+        if not live.get("job_id"):
+            warning = "no job ID was recorded, so a job may still be running"
+        elif _slurm_state_name(status) is None:
+            detail = f" ({live['detail']})" if live.get("detail") else ""
+            warning = f"its job could not be checked and may still be running{detail}"
+        elif not _status_is_terminal(live):
+            raise ExpctlError(
+                f"job {live['job_id']} is still {status}; stop it first: "
+                f"expctl cancel {experiment_id}"
+            )
+        else:
+            warning = "its job has finished, but the results were not collected"
+    target = closure_path(repo, config, experiment_id)
+    record = {
+        "schema_version": 1,
+        "experiment_id": experiment_id,
+        "closed_at": dt.datetime.now(dt.UTC).isoformat(),
+        "closed_by": getpass.getuser(),
+        "reason": reason,
+        "status": status,
+    }
+    _exclusive_write_text(
+        target, json.dumps(record, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+    )
+    result: dict[str, Any] = {
+        "experiment_id": experiment_id,
+        "path": str(target.relative_to(repo)).replace("\\", "/"),
+        "status": status,
+    }
+    if warning:
+        result["warning"] = warning
+    return result
+
+
+def close_requests(
+    repo: Path, config: Config, experiment_ids: list[str], *, reason: str
+) -> dict[str, Any]:
+    """Record that experiments will not go any further, and why.
+
+    The record is `results/<id>/closed.json`; the request, the receipt, and
+    any collected evidence stay as they are. A closed experiment is no longer
+    submitted, collected, validated, or listed as open. A job known to be
+    queued or running has to be cancelled first; one that cannot be checked,
+    for example because its host is gone, only adds a warning. Each request is
+    handled on its own, and failures are reported in the result.
+    """
+    reason = reason.strip()
+    if not reason:
+        raise ExpctlError("close needs a non-empty --reason")
+    closed: list[dict[str, Any]] = []
+    failed: list[dict[str, str]] = []
+    for experiment_id in experiment_ids:
+        try:
+            closed.append(_close_request(repo, config, experiment_id, reason=reason))
+        except ExpctlError as exc:
+            failed.append({"experiment_id": experiment_id, "error": str(exc)})
+    return {
+        "requested": experiment_ids,
+        "reason": reason,
+        "closed": closed,
+        "failed": failed,
+    }
+
+
+def reopen_requests(
+    repo: Path, config: Config, experiment_ids: list[str]
+) -> dict[str, Any]:
+    """Undo `close` by removing the closure records."""
+    reopened: list[dict[str, Any]] = []
+    failed: list[dict[str, str]] = []
+    for experiment_id in experiment_ids:
+        target = closure_path(repo, config, experiment_id)
+        try:
+            target.unlink()
+        except FileNotFoundError:
+            error = f"{experiment_id} is not closed"
+            failed.append({"experiment_id": experiment_id, "error": error})
+            continue
+        except OSError as exc:
+            error = f"could not remove {target}: {exc}"
+            failed.append({"experiment_id": experiment_id, "error": error})
+            continue
+        with contextlib.suppress(OSError):
+            target.parent.rmdir()  # only succeeds when nothing else is in it
+        status = _stored_request_state(repo, config, experiment_id)["status"]
+        reopened.append({"experiment_id": experiment_id, "status": status})
+    return {"requested": experiment_ids, "reopened": reopened, "failed": failed}
 
 
 def _render_table(headers: tuple[str, ...], rows: list[tuple[object, ...]]) -> str:
@@ -4859,6 +5279,109 @@ def _render_new_result(result: dict[str, Any]) -> str:
     )
 
 
+def _render_failed(result: dict[str, Any]) -> list[str]:
+    """The error table of a command that handled several requests, if any."""
+    failed = [
+        (str(item.get("experiment_id")), str(item.get("error")))
+        for item in result.get("failed", [])
+    ]
+    return ["", _render_table(("EXPERIMENT ID", "ERROR"), failed)] if failed else []
+
+
+def _render_pin_result(result: dict[str, Any], *, selection: list[str]) -> str:
+    requested, pinned = result["requested"], result["pinned"]
+    if not requested:
+        return "No requests waiting to be submitted; nothing to pin."
+    where = f"{result['commit'][:12]} ({result['branch'] or 'detached HEAD'})"
+    lines = [f"PINNED {len(pinned)} OF {len(requested)} REQUESTS TO {where}"]
+    if pinned:
+        lines.append(
+            _render_table(
+                ("EXPERIMENT ID", "PREVIOUS COMMIT"),
+                [
+                    (
+                        item["experiment_id"],
+                        (
+                            str(item["previous_commit"])[:12]
+                            if item["changed"]
+                            else "unchanged"
+                        ),
+                    )
+                    for item in pinned
+                ],
+            )
+        )
+    lines.extend(_render_failed(result))
+    if uncommitted := len(result["uncommitted_changes"]):
+        lines.extend(["", f"Uncommitted changes not in that commit: {uncommitted}"])
+    changed = [item["path"] for item in pinned if item["changed"]]
+    if changed:
+        folder = str(PurePosixPath(changed[0]).parent)
+        lines.extend(
+            [
+                "",
+                _render_next_steps(
+                    [
+                        shlex.join(["expctl", "validate", *selection]),
+                        shlex.join(["git", "add", folder]) + " && git commit",
+                    ]
+                ),
+            ]
+        )
+    return "\n".join(lines)
+
+
+def _render_close_result(result: dict[str, Any], *, selection: list[str]) -> str:
+    requested, closed = result["requested"], result["closed"]
+    if not requested:
+        return "No open experiments; nothing to close."
+    lines = [f"CLOSED {len(closed)} OF {len(requested)} EXPERIMENTS"]
+    if closed:
+        headers: tuple[str, ...] = ("EXPERIMENT ID", "WAS")
+        rows: list[tuple[object, ...]] = [
+            (item["experiment_id"], item["status"]) for item in closed
+        ]
+        if any(item.get("warning") for item in closed):
+            headers = (*headers, "WARNING")
+            rows = [
+                (*row, item.get("warning", ""))
+                for row, item in zip(rows, closed, strict=True)
+            ]
+        lines.append(_render_table(headers, rows))
+    lines.extend(_render_failed(result))
+    if closed:
+        folder = str(PurePosixPath(closed[0]["path"]).parent.parent)
+        lines.extend(
+            [
+                "",
+                _render_next_steps(
+                    [
+                        shlex.join(["git", "add", folder]) + " && git commit",
+                        "To reopen: "
+                        + shlex.join(["expctl", "close", *selection, "--undo"]),
+                    ]
+                ),
+            ]
+        )
+    return "\n".join(lines)
+
+
+def _render_reopen_result(result: dict[str, Any]) -> str:
+    requested, reopened = result["requested"], result["reopened"]
+    if not requested:
+        return "No closed experiments; nothing to reopen."
+    lines = [f"REOPENED {len(reopened)} OF {len(requested)} EXPERIMENTS"]
+    if reopened:
+        lines.append(
+            _render_table(
+                ("EXPERIMENT ID", "STATUS"),
+                [(item["experiment_id"], item["status"]) for item in reopened],
+            )
+        )
+    lines.extend(_render_failed(result))
+    return "\n".join(lines)
+
+
 def _render_validate_summary(
     experiment_id: str, request: dict[str, Any], *, verified_nodes: int | None
 ) -> str:
@@ -4935,6 +5458,7 @@ def _render_show_result(
             ("Decision rule", request["decision_rule"]),
             ("Rerun of", rerun_of),
             ("Status", status),
+            ("Closed", state.get("closed_reason")),
             ("Backend", backend),
             ("Commit", f"{code['commit']} ({code['branch']})"),
             ("Worktree", code["worktree"]),
@@ -4977,14 +5501,20 @@ def _render_validate_batch_result(result: dict[str, Any]) -> str:
     )
     submitted = [str(item) for item in result.get("submitted", [])]
     outcomes.update(
-        (experiment_id, ("submitted", "receipt exists; not checked again"))
+        (experiment_id, ("submitted", "already run; not checked again"))
         for experiment_id in submitted
     )
+    closed = [str(item) for item in result.get("closed", [])]
+    outcomes.update(
+        (experiment_id, ("closed", "closed; not checked")) for experiment_id in closed
+    )
     invalid = len(result.get("invalid", []))
-    valid = len(checked) - invalid - len(submitted)
+    valid = len(checked) - invalid - len(submitted) - len(closed)
     counts = f"{valid} VALID, {invalid} INVALID"
     if submitted:
         counts += f", {len(submitted)} ALREADY SUBMITTED"
+    if closed:
+        counts += f", {len(closed)} CLOSED"
     return "\n".join(
         [
             f"VALIDATED {len(checked)} REQUESTS: {counts}",
@@ -5169,6 +5699,7 @@ def _render_submit_batch_result(
     skip_node_check: bool,
     backend: str | None = None,
     allow_login_node: bool = False,
+    selection: list[str] | None = None,
 ) -> str:
     requested = list(result.get("requested", []))
     if not requested:
@@ -5194,7 +5725,7 @@ def _render_submit_batch_result(
     if failed:
         summary.append(_render_table(("EXPERIMENT ID", "ERROR"), list(failed)))
     if dry_run and done:
-        submit_command = ["expctl", "submit", "--all"]
+        submit_command = ["expctl", "submit", *(selection or ["--all"])]
         if backend is not None:
             submit_command.extend(["--backend", backend])
         if worktree_root is not None:
@@ -5216,6 +5747,7 @@ def _render_status_result(result: dict[str, Any], *, result_path: str) -> str:
     accounting = result.get("accounting", {})
     queue_rows = result.get("queue", [])
     cancellation = result.get("cancellation", {})
+    closed = result.get("closed", {})
     state = _status_state(result)
 
     queue_summary = None
@@ -5259,7 +5791,8 @@ def _render_status_result(result: dict[str, Any], *, result_path: str) -> str:
         (
             "Execution",
             accounting.get("state")
-            if receipt_status == "collected" and isinstance(accounting, dict)
+            if (receipt_status == "collected" or closed)
+            and isinstance(accounting, dict)
             else None,
         ),
         ("Exit", ", ".join(exit_codes) if exit_codes else None),
@@ -5285,10 +5818,20 @@ def _render_status_result(result: dict[str, Any], *, result_path: str) -> str:
             "Cancel reason",
             cancellation.get("reason") if isinstance(cancellation, dict) else None,
         ),
+        (
+            "Closed",
+            " ".join(
+                [str(closed.get("closed_at") or "")]
+                + ([f"by {closed['closed_by']}"] if closed.get("closed_by") else [])
+            ).strip(),
+        ),
+        ("Close reason", closed.get("reason")),
         ("Checked", result.get("checked_at")),
         ("Detail", detail),
     ]
-    if not result.get("job_id"):
+    if state == "CLOSED":
+        next_steps = None
+    elif not result.get("job_id"):
         next_steps = [f"Inspect {result_path}/receipt.json before retrying."]
     elif receipt_status == "collected" and result.get("report"):
         next_steps = [f"Review {result['report']}"]
@@ -5357,7 +5900,10 @@ def _render_collect_result(result: dict[str, Any], *, experiment_id: str) -> str
 
 
 def _render_collect_batch_result(
-    result: dict[str, Any], *, worktree_root: Path | None
+    result: dict[str, Any],
+    *,
+    worktree_root: Path | None,
+    selection: list[str] | None = None,
 ) -> str:
     uncollected = list(result.get("uncollected", []))
     if not uncollected:
@@ -5384,7 +5930,7 @@ def _render_collect_batch_result(
         summary.append(_render_table(("EXPERIMENT ID", "ERROR"), failed))
     next_steps: list[str] = []
     if pending:
-        collect_command = ["expctl", "collect", "--all"]
+        collect_command = ["expctl", "collect", *(selection or ["--all"])]
         if worktree_root is not None:
             collect_command.extend(["--worktree-root", str(worktree_root)])
         next_steps.append(shlex.join(collect_command))
@@ -5503,6 +6049,7 @@ STATUS_COLORS = {
     "cancel_requested": "\x1b[35m",
     "collected": "\x1b[32m",
     "reviewed": "\x1b[32m",
+    "closed": "\x1b[2m",
     "invalid": "\x1b[31m",
     "PENDING": "\x1b[33m",
     "CONFIGURING": "\x1b[33m",
@@ -5738,9 +6285,21 @@ def _stored_request_state(
     repo: Path, config: Config, experiment_id: str
 ) -> dict[str, Any]:
     """What the result directory records about a request, without asking a backend."""
+    state = _receipt_state(repo, config, experiment_id)
+    closure = _load_closure(repo, config, experiment_id)
+    if closure is not None and state["status"] != "reviewed":
+        state["status"] = "closed"
+        if isinstance(closure.get("reason"), str):
+            state["closed_reason"] = closure["reason"]
+    return state
+
+
+def _receipt_state(repo: Path, config: Config, experiment_id: str) -> dict[str, Any]:
     receipt_path = result_dir(repo, config, experiment_id) / "receipt.json"
     if not receipt_path.is_file():
-        return {"status": "requested"}
+        # A report without a receipt was written for a run outside expctl.
+        reported = report_path(repo, config, experiment_id).is_file()
+        return {"status": "reviewed" if reported else "requested"}
     try:
         receipt = _load_receipt(receipt_path)
     except ExpctlError as exc:
@@ -5762,6 +6321,43 @@ def _has_receipt(repo: Path, config: Config, experiment_id: str) -> bool:
     return (result_dir(repo, config, experiment_id) / "receipt.json").is_file()
 
 
+def _awaits_submission(repo: Path, config: Config, experiment_id: str) -> bool:
+    """Whether a request can still be submitted.
+
+    It cannot once it has a receipt, has been closed, or has a report, which
+    without a receipt means that it was run outside expctl.
+    """
+    return not (
+        _has_receipt(repo, config, experiment_id)
+        or closure_path(repo, config, experiment_id).is_file()
+        or report_path(repo, config, experiment_id).is_file()
+    )
+
+
+def _refuse_finished_request(repo: Path, config: Config, experiment_id: str) -> None:
+    """Raise for a request that was closed or reported without a receipt."""
+    closure = _load_closure(repo, config, experiment_id)
+    if closure is not None:
+        reason = f" ({closure['reason']})" if closure.get("reason") else ""
+        raise ExpctlError(
+            f"{experiment_id} is closed{reason}; to reopen it: "
+            f"expctl close {experiment_id} --undo"
+        )
+    report = report_path(repo, config, experiment_id)
+    if report.is_file() and not _has_receipt(repo, config, experiment_id):
+        raise ExpctlError(
+            f"{experiment_id} has a report but no receipt, so it was run without "
+            f"expctl: {report}. To run it again: expctl rerun {experiment_id}"
+        )
+
+
+def _is_finished(config: Config, status: str) -> bool:
+    """Whether nothing is left to do for an experiment with this status."""
+    return status in {"reviewed", "closed"} or (
+        status == "collected" and not config.report_required
+    )
+
+
 def _list_row_status(
     repo: Path, config: Config, experiment_id: str
 ) -> tuple[str, str | None]:
@@ -5771,8 +6367,8 @@ def _list_row_status(
     caller can refresh them together with one scheduler query.
     """
     receipt = result_dir(repo, config, experiment_id) / "receipt.json"
-    if not receipt.is_file():
-        return "requested", None
+    if not receipt.is_file() or closure_path(repo, config, experiment_id).is_file():
+        return _stored_request_state(repo, config, experiment_id)["status"], None
     try:
         receipt_data = _load_receipt(receipt)
     except ExpctlError as exc:
@@ -5818,6 +6414,15 @@ def _list_row_details(
     }
 
 
+def _request_title(path: Path) -> str | None:
+    """The title of a request file that need not be valid otherwise."""
+    try:
+        title = tomllib.loads(path.read_text(encoding="utf-8")).get("title")
+    except (OSError, UnicodeError, tomllib.TOMLDecodeError):
+        return None
+    return title if isinstance(title, str) else None
+
+
 def _list_request_batch(
     repo: Path,
     config: Config,
@@ -5831,10 +6436,11 @@ def _list_request_batch(
 
     Requests are parsed first so their pinned commits and scripts can be
     verified with a couple of batched Git queries instead of one Git process
-    per request. Only requests without a receipt are verified against the
-    pinned Git content: a submitted request can never be submitted again, so
-    a later policy change (such as a new required script line) must not turn
-    its recorded state into ``invalid``.
+    per request. Only requests that can still be submitted are verified against
+    the pinned Git content: a submitted request can never be submitted again,
+    so a later policy change (such as a new required script line) must not turn
+    its recorded state into ``invalid``. A closed request keeps that state even
+    when its file does not parse.
     """
     rows: list[dict[str, str]] = []
     loaded: list[tuple[int, str, dict[str, Any], bool]] = []
@@ -5843,9 +6449,16 @@ def _list_request_batch(
         try:
             data, _ = load_request(repo, config, experiment_id, check_git=False)
         except ExpctlError as exc:
-            rows.append({"id": experiment_id, "status": "invalid", "title": str(exc)})
+            closed = closure_path(repo, config, experiment_id).is_file()
+            rows.append(
+                {
+                    "id": experiment_id,
+                    "status": "closed" if closed else "invalid",
+                    "title": (closed and _request_title(path)) or str(exc),
+                }
+            )
             continue
-        unsubmitted = not _has_receipt(repo, config, experiment_id)
+        unsubmitted = _awaits_submission(repo, config, experiment_id)
         loaded.append((len(rows), experiment_id, data, unsubmitted))
         rows.append(
             {"id": experiment_id, "status": "requested", "title": data["title"]}
@@ -6058,11 +6671,11 @@ def _overview_step(
 ) -> tuple[str, str] | None:
     """Return the lifecycle stage of a `list` row and the action it needs next.
 
-    A reviewed experiment has nothing left to do and returns None.
+    A finished experiment has nothing left to do and returns None.
     """
     experiment_id, status = row["id"], row["status"]
     folded = status.casefold()
-    if folded == "reviewed":
+    if _is_finished(config, folded):
         return None
     if folded == "requested":
         return "submit", shlex.join(["expctl", "submit", reference])
@@ -6091,7 +6704,7 @@ def _overview_step(
 
 
 def overview(repo: Path, config: Config) -> dict[str, Any]:
-    """List every experiment that is not reviewed yet with its next action.
+    """List every experiment that is not finished yet with its next action.
 
     States are refreshed exactly as `list` refreshes them. Rows are ordered by
     lifecycle stage, oldest ID first within a stage, and a stage with several
@@ -6114,21 +6727,74 @@ def overview(repo: Path, config: Config) -> dict[str, Any]:
         )
         if stages[stage] > 1
     ]
+    statuses = Counter(row["status"] for row in rows)
     return {
         "experiments": experiments,
         "batch": batch,
-        "reviewed": len(rows) - len(experiments),
+        "reviewed": statuses["reviewed"],
+        "closed": statuses["closed"],
+        # Collected experiments only count as finished without a report rule.
+        "collected": 0 if config.report_required else statuses["collected"],
         "total": len(rows),
     }
 
 
+def status_rows(
+    repo: Path, config: Config, experiment_ids: list[str]
+) -> dict[str, Any]:
+    """The live state and next action of several requests.
+
+    Rows carry what `list --long` shows plus the overview's `stage` and `next`
+    (`done` and an empty string for a finished experiment). All SLURM jobs are
+    refreshed with one scheduler query, so watching many stays cheap.
+    """
+    paths = [request_path(repo, config, item) for item in experiment_ids]
+    for path in paths:
+        if not path.is_file():
+            raise ExpctlError(f"request not found: {path}")
+    rows, warning = _list_request_batch(
+        repo, config, paths, commit_cache={}, script_cache={}, details=True
+    )
+    references = _short_references(_existing_request_ids(repo, config))
+    for row in rows:
+        for key, _ in LIST_LONG_COLUMNS:
+            row.setdefault(key, "")
+        step = _overview_step(repo, config, row, references[row["id"]])
+        row["stage"], row["next"] = step or ("done", "")
+    result: dict[str, Any] = {"experiments": rows}
+    if warning:
+        result["warning"] = warning
+    return result
+
+
+def _render_status_rows(result: dict[str, Any]) -> str:
+    rows = result["experiments"]
+    if not rows:
+        return "No experiment requests."
+    lines = [
+        _render_table(
+            ("EXPERIMENT ID", "STATUS", "JOB ID", "NEXT"),
+            [(row["id"], row["status"], row["job_id"], row["next"]) for row in rows],
+        )
+    ]
+    if result.get("warning"):
+        lines.extend(["", f"Warning: {result['warning']}"])
+    return "\n".join(lines)
+
+
 def _render_overview(result: dict[str, Any]) -> str:
     experiments = result["experiments"]
-    reviewed = result["reviewed"]
+    finished = {
+        status: result[status]
+        for status in ("reviewed", "closed", "collected")
+        if result.get(status)
+    }
     start = 'expctl new <name> --title "<title>"'
-    if not experiments and reviewed:
+    if not experiments and finished:
+        *others, last = finished
+        states = f"{', '.join(others)} or {last}" if others else last
         lines = [
-            "Nothing to do: every experiment is reviewed.",
+            f"Nothing to do: every experiment is {states}.",
             f"Start another with: {start}",
         ]
     elif not experiments:
@@ -6144,10 +6810,11 @@ def _render_overview(result: dict[str, Any]) -> str:
         ]
         if result["batch"]:
             lines.append(f"All at once: {', '.join(result['batch'])}")
-        if reviewed:
+        if finished:
+            counts = ", ".join(f"{count} {name}" for name, count in finished.items())
             lines.append(
-                f"{reviewed} reviewed experiment{'s' if reviewed != 1 else ''} "
-                "not shown: expctl list --status reviewed"
+                f"{counts} experiment{'s' if sum(finished.values()) != 1 else ''} "
+                f"not shown: expctl list --status {','.join(finished)}"
             )
     lines.append("Every command, by workflow stage: expctl --help")
     return "\n".join(lines)
@@ -6215,7 +6882,7 @@ def _select_list_rows(
 COMMAND_GROUPS = (
     ("Everyday, in order", ("new", "submit", "status", "collect", "report")),
     ("Inspect", ("list", "show", "logs", "validate")),
-    ("Cancel, repeat, clean up", ("cancel", "rerun", "clean")),
+    ("Change, repeat, finish", ("pin", "cancel", "rerun", "close", "clean")),
     ("Set up", ("init", "doctor")),
 )
 
@@ -6248,6 +6915,18 @@ def _command_listing(summaries: dict[str, str], width: int) -> str:
     return "\n\n".join(blocks)
 
 
+def _add_experiment_ids(
+    command: argparse.ArgumentParser, purpose: str, *, nargs: str = "*"
+) -> None:
+    command.add_argument(
+        "experiment_ids",
+        metavar="ID",
+        nargs=nargs,
+        help=f"request to {purpose}; several IDs and quoted patterns such as "
+        "'lr-*' are allowed",
+    )
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="expctl",
@@ -6256,7 +6935,9 @@ def _parser() -> argparse.ArgumentParser:
         description="Manage repository-backed asynchronous experiment handoffs.",
         epilog=(
             "An ID argument naming an existing request may be shortened to its "
-            "short name or any part that matches one request; @ names the newest."
+            "short name or any part that matches one request; @ names the newest. "
+            "validate, submit, status, collect, pin, and close take several IDs "
+            "and quoted patterns such as 'lr-*'."
         ),
     )
     parser.add_argument("--version", action="version", version=f"expctl {__version__}")
@@ -6373,12 +7054,23 @@ def _parser() -> argparse.ArgumentParser:
         help="show all matching experiments, ignoring display.list_limit",
     )
 
+    pin = subparsers.add_parser(
+        "pin", help="move requests that were not submitted yet to the current HEAD"
+    )
+    _add_experiment_ids(pin, "pin", nargs="+")
+    pin.add_argument(
+        "--allow-dirty",
+        action="store_true",
+        help="pin even when changes outside the requests are not included in HEAD",
+    )
+    pin.add_argument(
+        "--json", action="store_true", help="emit JSON even in an interactive terminal"
+    )
+
     validate = subparsers.add_parser(
         "validate", help="validate one request, or every request"
     )
-    validate.add_argument(
-        "experiment_id", metavar="ID", nargs="?", help="request to validate"
-    )
+    _add_experiment_ids(validate, "validate")
     validate.add_argument(
         "--all",
         action="store_true",
@@ -6401,9 +7093,7 @@ def _parser() -> argparse.ArgumentParser:
     submit = subparsers.add_parser(
         "submit", help="start one request, or every request without a receipt"
     )
-    submit.add_argument(
-        "experiment_id", metavar="ID", nargs="?", help="request to submit"
-    )
+    _add_experiment_ids(submit, "submit")
     submit.add_argument(
         "--all",
         action="store_true",
@@ -6450,14 +7140,14 @@ def _parser() -> argparse.ArgumentParser:
     status = subparsers.add_parser(
         "status", help="report queue and accounting state for a submitted request"
     )
-    status.add_argument("experiment_id", metavar="ID")
+    _add_experiment_ids(status, "report on", nargs="+")
     status.add_argument(
         "--watch",
         nargs="?",
         const=5.0,
         type=_positive_seconds,
         metavar="SECONDS",
-        help="refresh until the job reaches a terminal state (default: every 5s)",
+        help="refresh until every job reaches a terminal state (default: every 5s)",
     )
     status.add_argument(
         "--json", action="store_true", help="emit JSON even in an interactive terminal"
@@ -6504,9 +7194,7 @@ def _parser() -> argparse.ArgumentParser:
         "collect",
         help="copy logs and extract metrics for one request, or every finished one",
     )
-    collect.add_argument(
-        "experiment_id", metavar="ID", nargs="?", help="request to collect"
-    )
+    _add_experiment_ids(collect, "collect")
     collect.add_argument(
         "--all",
         action="store_true",
@@ -6524,6 +7212,21 @@ def _parser() -> argparse.ArgumentParser:
         ),
     )
     collect.add_argument(
+        "--json", action="store_true", help="emit JSON even in an interactive terminal"
+    )
+
+    close = subparsers.add_parser(
+        "close", help="mark experiments that will not go any further, with a reason"
+    )
+    _add_experiment_ids(close, "close", nargs="+")
+    close_action = close.add_mutually_exclusive_group(required=True)
+    close_action.add_argument(
+        "--reason", metavar="TEXT", help="why it ends here, recorded in closed.json"
+    )
+    close_action.add_argument(
+        "--undo", action="store_true", help="reopen closed experiments"
+    )
+    close.add_argument(
         "--json", action="store_true", help="emit JSON even in an interactive terminal"
     )
 
@@ -6633,6 +7336,43 @@ def _watch_status_command(
         time.sleep(interval)
 
 
+def _watch_status_rows(
+    repo: Path,
+    config: Config,
+    experiment_ids: list[str],
+    *,
+    interval: float,
+    force_json: bool,
+) -> int:
+    human = sys.stdout.isatty() and not force_json
+    first = True
+    while True:
+        result = status_rows(repo, config, experiment_ids)
+        if human:
+            if not first and os.environ.get("TERM") != "dumb":
+                sys.stdout.write("\x1b[2J\x1b[H")
+            print(_stdout_safe(_render_status_rows(result)))
+        else:
+            print(json.dumps(result, ensure_ascii=True, sort_keys=True), flush=True)
+        if not any(row["stage"] == "running" for row in result["experiments"]):
+            return 0
+        first = False
+        time.sleep(interval)
+
+
+def _finish_batch(args: argparse.Namespace, result: dict[str, Any], what: str) -> int:
+    """Report the failures of a command that handled several requests."""
+    if not result["failed"]:
+        return 0
+    if not args.several:  # one named request: its error is the outcome
+        raise ExpctlError(result["failed"][0]["error"])
+    print(
+        f"error: {len(result['failed'])} of {len(result['requested'])} {what}",
+        file=sys.stderr,
+    )
+    return 2
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
@@ -6666,9 +7406,29 @@ def main(argv: list[str] | None = None) -> int:
             result = overview(repo, config)
             _print_command_result(result, _render_overview(result), force_json=False)
             return 0
+        references = getattr(args, "experiment_ids", None)
+        if references is not None:
+            if "all" in args and args.all == bool(references):
+                raise ExpctlError(
+                    f"{args.command} needs exactly one of experiment IDs or --all"
+                )
+            selecting = args.command
+            if selecting == "close" and args.undo:
+                selecting = "reopen"
+            args.experiment_ids, notes = select_experiment_ids(
+                repo, config, references, command=selecting
+            )
+            for note in notes:
+                print(f"expctl: {note}", file=sys.stderr)
+            # One plain reference keeps the single-request output; anything
+            # else gets the batch output, however many requests it selects.
+            args.several = len(references) > 1 or any(map(_is_pattern, references))
+            args.experiment_id = (
+                args.experiment_ids[0] if references and not args.several else None
+            )
         id_argument = "source_id" if args.command == "new" else "experiment_id"
         reference = getattr(args, id_argument, None)
-        if reference is not None:
+        if references is None and reference is not None:
             resolved = resolve_experiment_id(repo, config, reference)
             setattr(args, id_argument, resolved)
             if resolved != reference:
@@ -6718,13 +7478,36 @@ def main(argv: list[str] | None = None) -> int:
                 output = _render_list_tsv(rows, details=args.long)
             if output:
                 print(_stdout_safe(output))
-        elif args.command == "validate":
-            if args.all == (args.experiment_id is not None):
-                raise ExpctlError(
-                    "validate needs exactly one of an experiment ID or --all"
+        elif args.command == "pin":
+            result = pin_requests(
+                repo, config, args.experiment_ids, allow_dirty=args.allow_dirty
+            )
+            if result["pinned"] or args.several:
+                _print_command_result(
+                    result,
+                    _render_pin_result(result, selection=references),
+                    force_json=args.json,
                 )
-            if args.all:
-                batch = validate_requests(repo, config)
+            return _finish_batch(args, result, "requests could not be pinned")
+        elif args.command == "close":
+            if args.undo:
+                result = reopen_requests(repo, config, args.experiment_ids)
+                human_output = _render_reopen_result(result)
+                done, what = result["reopened"], "experiments could not be reopened"
+            else:
+                result = close_requests(
+                    repo, config, args.experiment_ids, reason=args.reason
+                )
+                human_output = _render_close_result(result, selection=references)
+                done, what = result["closed"], "experiments could not be closed"
+            if done or args.several:
+                _print_command_result(result, human_output, force_json=args.json)
+            return _finish_batch(args, result, what)
+        elif args.command == "validate":
+            if args.all or args.several:
+                batch = validate_requests(
+                    repo, config, None if args.all else args.experiment_ids
+                )
                 _print_command_result(
                     batch, _render_validate_batch_result(batch), force_json=args.json
                 )
@@ -6772,11 +7555,7 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(json.dumps(request, indent=2, sort_keys=True))
         elif args.command == "submit":
-            if args.all == (args.experiment_id is not None):
-                raise ExpctlError(
-                    "submit needs exactly one of an experiment ID or --all"
-                )
-            if args.all:
+            if args.all or args.several:
                 batch = submit_requested(
                     repo,
                     config,
@@ -6785,6 +7564,7 @@ def main(argv: list[str] | None = None) -> int:
                     worktree_root=args.worktree_root,
                     backend=args.backend,
                     allow_login_node=args.allow_login_node,
+                    experiment_ids=None if args.all else args.experiment_ids,
                 )
                 _print_command_result(
                     batch,
@@ -6795,6 +7575,7 @@ def main(argv: list[str] | None = None) -> int:
                         skip_node_check=args.skip_node_check,
                         backend=args.backend,
                         allow_login_node=args.allow_login_node,
+                        selection=references,
                     ),
                     force_json=args.json,
                 )
@@ -6829,8 +7610,22 @@ def main(argv: list[str] | None = None) -> int:
                 force_json=args.json,
             )
         elif args.command == "status":
+            if args.several and args.watch is None:
+                result = status_rows(repo, config, args.experiment_ids)
+                _print_command_result(
+                    result, _render_status_rows(result), force_json=args.json
+                )
+                return 0
             if args.watch is not None:
                 try:
+                    if args.several:
+                        return _watch_status_rows(
+                            repo,
+                            config,
+                            args.experiment_ids,
+                            interval=args.watch,
+                            force_json=args.json,
+                        )
                     return _watch_status_command(
                         repo,
                         config,
@@ -6886,18 +7681,19 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 sys.stdout.write(_stdout_safe(_render_logs(result)))
         elif args.command == "collect":
-            if args.all == (args.experiment_id is not None):
-                raise ExpctlError(
-                    "collect needs exactly one of an experiment ID or --all"
-                )
-            if args.all:
+            if args.all or args.several:
                 batch = collect_submitted(
-                    repo, config, worktree_root=args.worktree_root
+                    repo,
+                    config,
+                    worktree_root=args.worktree_root,
+                    experiment_ids=None if args.all else args.experiment_ids,
                 )
                 _print_command_result(
                     batch,
                     _render_collect_batch_result(
-                        batch, worktree_root=args.worktree_root
+                        batch,
+                        worktree_root=args.worktree_root,
+                        selection=references,
                     ),
                     force_json=args.json,
                 )

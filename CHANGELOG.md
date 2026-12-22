@@ -1,5 +1,37 @@
 # Changelog
 
+## Unreleased
+
+- Added `expctl close <id>... --reason TEXT` for experiments that will not go
+  any further: never submitted, superseded, or lost with their machine. It
+  writes `results/<id>/closed.json` with the reason, who, and when, and leaves
+  the request, receipt, and evidence alone. A closed experiment is `closed` in
+  `list`, is left out of the bare `expctl` overview, `submit --all`, and
+  `collect --all`, and is not checked by `validate --all` even when its request
+  is invalid. A job known to be queued or running must be cancelled first; one
+  that cannot be checked from this host only adds a warning, and once closed
+  it no longer blocks its worktree path. `close --undo` reopens. It also works
+  on Windows.
+- Added `expctl pin <id>...`, which moves requests that were not submitted yet
+  to the current `HEAD` by rewriting only `code.commit` and `code.branch`. It
+  refuses uncommitted changes outside the requests directory unless
+  `--allow-dirty` is given, and never touches a submitted request.
+- `submit`, `collect`, `status`, `validate`, `pin`, and `close` take several
+  IDs and quoted patterns such as `'e86-*'`, matched against the short name or
+  the whole ID. A pattern selects only the requests the command can act on and
+  names the ones it skipped on stderr. Several IDs or a pattern give the output
+  of `--all`; `status` shows one row per request, refreshes all SLURM jobs with
+  one scheduler query, and `--watch` waits for every job.
+- A request with a `report.md` but no receipt, which was run without expctl, is
+  now `reviewed` instead of `requested`. `submit` refuses it and `submit --all`
+  skips it; it used to be offered for submission and would have run again.
+  `rerun` accepts it.
+- Added `report.required` to `expctl.toml` (default `true`). With `false`, the
+  bare `expctl` overview counts a collected experiment as finished, for
+  repositories that record conclusions elsewhere.
+- The JSON of the bare `expctl` overview gained `closed` and `collected`
+  counts, and that of `validate --all` a `closed` array.
+
 ## 0.13.2 — 2026-11-08
 
 - `list` and `validate --all` no longer check a request that already has a

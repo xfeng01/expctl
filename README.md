@@ -105,6 +105,17 @@ To repeat an experiment, `expctl rerun lr-sweep` copies it to a new ID for the
 same code, while `expctl new lr-sweep-v2 --from lr-sweep` pins the current
 `HEAD` instead. `expctl cancel` stops a job and records who stopped it and
 why, and `expctl clean` removes a worktree once its results are collected.
+
+Requests that belong together can be handled together:
+
+```bash
+expctl pin 'lr-*'                  # the code changed before the run: pin HEAD again
+expctl submit 'lr-*'
+expctl status 'lr-*' --watch       # one table, until every job has finished
+expctl collect 'lr-*'
+expctl close lr-old --reason "superseded by lr-sweep"   # will never be run
+```
+
 `expctl --help` lists every command grouped by workflow stage.
 
 ## Commands
@@ -128,6 +139,9 @@ expctl doctor [--backend slurm|local] [--cluster] [--json]
 # copies every setting of an existing request but pins the current HEAD.
 expctl new <id> [--from ID] [--title TEXT] [--allow-dirty] [--json]
 
+# Move requests that were not submitted yet to the current HEAD.
+expctl pin <id>... [--allow-dirty] [--json]
+
 # List, filter, sort, and limit experiment requests.
 expctl list [--table | --tsv | --json] [-l | --long] [--status STATUS[,STATUS...]] [--sort newest|oldest] [--limit N | --all] [--no-color]
 
@@ -138,7 +152,7 @@ expctl show <id> [--json]
 
 # Validate the request, pinned commit, script, and resource policy; a terminal
 # also gets a one-screen summary of what was pinned.
-expctl validate <id> [--json]
+expctl validate <id>... [--json]
 
 # Validate every request, oldest ID first, and exit non-zero if any is
 # invalid; suitable for CI or a pre-commit hook.
@@ -146,15 +160,16 @@ expctl validate --all [--json]
 
 # Preview or submit through the backend declared by the request.
 # --backend local runs a [slurm] request's pinned script on this host.
-expctl submit <id> [--backend slurm|local] [--dry-run] [--worktree-root DIR] [--skip-node-check] [--allow-login-node] [--json]
+expctl submit <id>... [--backend slurm|local] [--dry-run] [--worktree-root DIR] [--skip-node-check] [--allow-login-node] [--json]
 
-# Submit every request that has no receipt yet, oldest ID first. Each request
+# Submit every request still waiting for it, oldest ID first. Each request
 # is validated and submitted on its own; failures are reported and the rest
 # continue, and the exit status is non-zero if any failed.
 expctl submit --all [--backend slurm|local] [--dry-run] [--worktree-root DIR] [--skip-node-check] [--allow-login-node] [--json]
 
-# Show detailed state once, or refresh until the job finishes.
-expctl status <id> [--watch [SECONDS]] [--json]
+# Show detailed state once, or refresh until the job finishes. Several IDs or
+# a pattern give one row per request.
+expctl status <id>... [--watch [SECONDS]] [--json]
 
 # Show the last 100 log lines, or keep following new output.
 expctl logs <id> [--tail N] [--follow] [--worktree-root DIR]
@@ -163,12 +178,16 @@ expctl logs <id> [--tail N] [--follow] [--worktree-root DIR]
 expctl cancel <id> [--reason TEXT] [--dry-run] [--json]
 
 # Copy logs, extract metrics, and record the execution verdict.
-expctl collect <id> [--worktree-root DIR] [--json]
+expctl collect <id>... [--worktree-root DIR] [--json]
 
 # Collect every submitted request that is not collected yet, oldest ID
 # first. Jobs still queued or running are reported and skipped; any other
 # failure is reported, the rest continue, and the exit status is non-zero.
 expctl collect --all [--worktree-root DIR] [--json]
+
+# Mark experiments that will not go any further, or reopen them.
+expctl close <id>... --reason TEXT [--json]
+expctl close <id>... --undo [--json]
 
 # Preview or remove the verified worktree after collection.
 expctl clean <id> [--dry-run] [--worktree-root DIR] [--json]
@@ -193,6 +212,16 @@ that matches exactly one request is enough, and `@` names the newest request in
 expansion is echoed on stderr, for example `expctl: cross-probe ->
 20260829-cross-probe`. PowerShell needs the quoted form `'@'`.
 
+Where the reference shows `<id>...`, several IDs and patterns with `*`, `?`, or
+`[...]` are accepted. A pattern is matched against the short name and the whole
+ID, so `'e86-*'` and `'202611*'` both work; quote it so that the shell leaves
+it alone. It selects, oldest first, only the requests the command can act on
+and names the others on stderr: `collect 'e86-*'` takes the ones submitted and
+not collected yet, so it can be repeated until every job is in. An ID you name
+yourself is never skipped; if the command cannot handle it, that is an error.
+Several IDs or a pattern produce the same output as `--all`, with the requests
+handled one by one in the order given and a non-zero exit if any failed.
+
 `submit`, `status`, `logs --follow`, `cancel`, `collect`, and `clean` run on the
 Linux execution host. The other commands also work on Windows; non-following
 `logs` works wherever its log path is available.
@@ -213,7 +242,9 @@ A local job that runs on another host names that host
 without `squeue` or `sacct` names the cluster. Commands name each request by
 its short name when no other request shares it. Redirected output is a JSON
 object whose `experiments` rows carry `stage` and `next`; the stages are
-`submit`, `running`, `collect`, `elsewhere`, `report`, and `attention`.
+`submit`, `running`, `collect`, `elsewhere`, `report`, and `attention`. The
+rows of `status` for several requests carry the same fields, with the stage
+`done` for a finished experiment.
 Outside an initialized repository, `expctl` prints the grouped help and the
 reason.
 
@@ -266,6 +297,29 @@ environment, and outputs, replaces only the ID, branch, commit, and worktree
 name, and drops any `rerun_of`. (`rerun` is for the same code; `new --from`
 pins the current `HEAD`.)
 
+`pin` is for requests whose code changed before they were submitted: it sets
+`code.commit` and `code.branch` to the current `HEAD` and leaves every other
+byte of the file alone. Like `new`, it refuses uncommitted changes unless
+`--allow-dirty` is given, except for changes to the request files themselves.
+A request with a receipt is never changed.
+
+`close` ends an experiment that will not go any further: one that was never
+submitted, was superseded, or ran on a machine that is gone. It writes the
+reason to `results/<id>/closed.json` and changes nothing else. A closed
+experiment is no longer submitted, collected, validated, or listed as open,
+and `--undo` reopens it. A job known to be queued or running has to be
+cancelled first. When the job cannot be checked from this host, `close` warns
+and takes your word that it is over, and the job stops blocking its worktree
+path for later submissions. To close everything `list` calls invalid:
+
+```bash
+expctl list --all --status invalid --tsv | cut -f1 |
+  xargs expctl close --reason "never submitted"
+```
+
+Commit `closed.json` like a receipt. Another machine knows that the experiment
+is closed only once it has the file and an expctl version that has `close`.
+
 `new` refuses a dirty working tree because uncommitted changes are not part of
 the pinned `HEAD`; `--allow-dirty` is an explicit override. `validate` rejects
 a request that still carries starter-template placeholder values (title,
@@ -290,6 +344,15 @@ result directory afterward. `clean` only removes a verified worktree after
 collection and refuses one still claimed by an uncollected rerun.
 
 ### Settings
+
+A collected experiment stays open until `results/<id>/report.md` exists. If
+the repository records its conclusions elsewhere, turn that off in
+`expctl.toml`, and the bare `expctl` counts a collected experiment as finished:
+
+```toml
+[report]
+required = false
+```
 
 Set a repository-wide default row count in `expctl.toml`:
 
@@ -455,6 +518,7 @@ expctl/
 |-- results/<id>/logs/          collected execution output
 |-- results/<id>/metrics.json   extracted metrics
 |-- results/<id>/report.md      human conclusion
+|-- results/<id>/closed.json    why the experiment was closed, if it was
 |-- templates/request.toml      request template
 ```
 
@@ -466,7 +530,9 @@ requested -> preparing/submitting -> submitted -> [cancel_requested] -> collecte
 
 `reviewed` means `results/<id>/report.md` exists: `expctl report` scaffolds it
 from the request, receipt, and metrics, and `list`/`status` show the state,
-but no receipt field is written for it. For SLURM, `submission_unknown` means
+but no receipt field is written for it. A report without a receipt also counts
+as `reviewed`: that experiment was run without expctl, and `submit` refuses to
+run it again. `closed` can end the lifecycle at any point. For SLURM, `submission_unknown` means
 `sbatch` may have accepted the job but no job ID was safely recorded; reconcile
 it with SLURM manually.
 

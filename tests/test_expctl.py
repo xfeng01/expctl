@@ -3399,7 +3399,7 @@ def test_validate_all_reports_every_invalid_request_and_fails(
     assert core.main(["validate", "good", "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["verified_max_concurrent_nodes"] == 2
     assert core.main(["validate"]) == 2
-    assert "exactly one of an experiment ID or --all" in capsys.readouterr().err
+    assert "exactly one of experiment IDs or --all" in capsys.readouterr().err
 
 
 def _collected_receipt(repo: Path, experiment_id: str) -> Path:
@@ -4501,3 +4501,514 @@ def test_command_listing_keeps_an_ungrouped_command_visible() -> None:
     )
     assert "Everyday, in order:\n  new" in listing
     assert "Other:\n  frobnicate" in listing
+
+
+def _write_report(repo: Path, experiment_id: str) -> None:
+    directory = repo / "expctl" / "results" / experiment_id
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "report.md").write_text("# Conclusion\n", encoding="utf-8")
+
+
+def test_patterns_select_the_requests_a_command_can_act_on(tmp_path: Path) -> None:
+    repo = _example_repo(tmp_path)
+    config = load_config(repo)
+    for name in ("e86-prep", "e86-eval-s0", "e86-eval-s1", "e87-prep"):
+        _write_pinned_request(repo, f"20261127-{name}", ZERO_COMMIT)
+    _collected_receipt(repo, "20261127-e86-prep")
+    _fake_receipt(repo, "20261127-e86-eval-s0")
+
+    def select(command: str, *references: str) -> tuple[list[str], list[str]]:
+        return core.select_experiment_ids(
+            repo, config, list(references), command=command
+        )
+
+    # A pattern matches the short name or the whole ID, in any case.
+    everything = [
+        "20261127-e86-eval-s0",
+        "20261127-e86-eval-s1",
+        "20261127-e86-prep",
+    ]
+    assert select("status", "e86-*")[0] == everything
+    assert select("validate", "20261127-E86*")[0] == everything
+    skipped = (
+        "skipped 2 not waiting to be submitted: 20261127-e86-eval-s0, 20261127-e86-prep"
+    )
+    assert select("submit", "e86-*") == (
+        ["20261127-e86-eval-s1"],
+        [f"e86-* -> 1 request; {skipped}"],
+    )
+    assert select("collect", "e86-*")[0] == ["20261127-e86-eval-s0"]
+    assert select("close", "e86-*")[0] == everything
+    assert select("reopen", "e86-*")[0] == []
+
+    # Named requests are never left out, keep their order, and count once.
+    assert select("submit", "e87-prep", "e86-prep", "e8*") == (
+        ["20261127-e87-prep", "20261127-e86-prep", "20261127-e86-eval-s1"],
+        [
+            "e87-prep -> 20261127-e87-prep",
+            "e86-prep -> 20261127-e86-prep",
+            f"e8* -> 2 requests; {skipped}",
+        ],
+    )
+    with pytest.raises(ExpctlError, match="no experiment request matches 'e99-"):
+        select("submit", "e99-*")
+    with pytest.raises(ExpctlError, match=r"'\*e86-eval\*' to take them all"):
+        select("submit", "e86-eval")
+
+
+def test_submit_and_collect_take_several_requests(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = _example_repo(tmp_path)
+    monkeypatch.setattr(core, "find_repo_root", lambda: repo)
+    for name in ("sweep-a", "sweep-b", "probe"):
+        _write_pinned_request(repo, f"20260102-{name}", ZERO_COMMIT)
+    submitted: list[str] = []
+
+    def fake_submit(
+        _repo: Path, _config: Config, experiment_id: str, **kwargs: Any
+    ) -> dict[str, Any]:
+        submitted.append(experiment_id)
+        return {"experiment_id": experiment_id, "command": ["sbatch"]}
+
+    monkeypatch.setattr(core, "submit_request", fake_submit)
+    assert core.main(["submit", "probe", "sweep-*", "--json"]) == 0
+    captured = capsys.readouterr()
+    assert submitted == ["20260102-probe", "20260102-sweep-a", "20260102-sweep-b"]
+    assert json.loads(captured.out)["requested"] == submitted
+    assert "expctl: sweep-* -> 2 requests\n" in captured.err
+
+    # The suggested command repeats the selection instead of widening it.
+    monkeypatch.setattr(core.sys.stdout, "isatty", lambda: True)
+    assert core.main(["submit", "sweep-*", "--dry-run"]) == 0
+    assert "expctl submit 'sweep-*'" in capsys.readouterr().out
+    monkeypatch.setattr(core.sys.stdout, "isatty", lambda: False)
+
+    _fake_receipt(repo, "20260102-sweep-a")
+    _collected_receipt(repo, "20260102-sweep-b")
+    collected: list[str] = []
+
+    def fake_collect(
+        _repo: Path, _config: Config, experiment_id: str, **kwargs: Any
+    ) -> dict[str, Any]:
+        collected.append(experiment_id)
+        raise core.ExpctlNotReady("job 123 is still in the queue")
+
+    monkeypatch.setattr(core, "collect_request", fake_collect)
+    assert core.main(["collect", "sweep-*"]) == 0
+    assert collected == ["20260102-sweep-a"]
+    assert json.loads(capsys.readouterr().out)["pending"][0]["experiment_id"] == (
+        "20260102-sweep-a"
+    )
+
+    # A pattern that leaves nothing to do is not an error.
+    assert core.main(["submit", "sweep-*"]) == 0
+    assert json.loads(capsys.readouterr().out)["requested"] == []
+
+
+def test_validate_takes_several_requests(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = _pinned_repo(tmp_path)
+    (repo / "scripts").mkdir()
+    (repo / "scripts" / "sweep.slurm").write_text(
+        "#!/bin/bash\n#SBATCH -p example-partition\n#SBATCH --nodes=2\n",
+        encoding="utf-8",
+    )
+    commit = _commit_all(repo, "add sweep script")
+    _write_pinned_request(repo, "20260101-good", commit)
+    _write_pinned_request(repo, "20260102-bad", commit, script="nope.slurm")
+    _write_pinned_request(repo, "20260103-other", commit, script="nope.slurm")
+    monkeypatch.setattr(core, "find_repo_root", lambda: repo)
+
+    assert core.main(["validate", "good", "bad"]) == 2
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert payload["checked"] == ["20260101-good", "20260102-bad"]
+    assert [item["experiment_id"] for item in payload["invalid"]] == ["20260102-bad"]
+    assert "error: 1 of 2 requests are invalid" in captured.err
+    assert core.main(["validate", "g*"]) == 0
+    assert json.loads(capsys.readouterr().out)["checked"] == ["20260101-good"]
+
+
+def test_status_of_several_requests_uses_one_scheduler_refresh(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = _example_repo(tmp_path)
+    monkeypatch.setattr(core, "find_repo_root", lambda: repo)
+    monkeypatch.setattr(core.shutil, "which", lambda name: f"/usr/bin/{name}")
+    for number, name in enumerate(("sweep-a", "sweep-b", "sweep-c"), start=1):
+        experiment_id = f"20260102-{name}"
+        _write_pinned_request(repo, experiment_id, ZERO_COMMIT)
+        receipt = _fake_receipt(repo, experiment_id)
+        payload = json.loads(receipt.read_text(encoding="utf-8"))
+        receipt.write_text(
+            json.dumps({**payload, "job_id": str(number)}), encoding="utf-8"
+        )
+    _collected_receipt(repo, EXAMPLE_ID)
+    _write_report(repo, EXAMPLE_ID)
+    answers = iter(
+        [
+            {"1": "RUNNING", "2": "COMPLETED", "3": "PENDING"},
+            {"1": "COMPLETED", "2": "COMPLETED", "3": "RUNNING"},
+            {"1": "COMPLETED", "2": "COMPLETED", "3": "FAILED"},
+        ]
+    )
+    queries: list[list[str]] = []
+
+    def fake_statuses(_repo: Path, job_ids: list[str]) -> tuple[dict[str, str], None]:
+        queries.append(job_ids)
+        return next(answers), None
+
+    monkeypatch.setattr(core, "_live_scheduler_statuses", fake_statuses)
+    sleeps: list[float] = []
+    monkeypatch.setattr(core.time, "sleep", sleeps.append)
+
+    assert core.main(["status", "sweep-*", "example", "--watch", "30"]) == 0
+    snapshots = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert queries == [["1", "2", "3"]] * 3
+    assert sleeps == [30.0, 30.0]
+    assert [
+        (row["id"], row["stage"], row["next"]) for row in snapshots[0]["experiments"]
+    ] == [
+        ("20260102-sweep-a", "running", "expctl status sweep-a --watch"),
+        ("20260102-sweep-b", "collect", "expctl collect sweep-b"),
+        ("20260102-sweep-c", "running", "expctl status sweep-c --watch"),
+        (EXAMPLE_ID, "done", ""),
+    ]
+    assert snapshots[-1]["experiments"][2]["status"] == "FAILED"
+    human = core._render_status_rows(snapshots[-1])
+    assert "JOB ID" in human and "expctl collect sweep-c" in human
+
+    assert core.main(["status", EXAMPLE_ID, "20260109-missing"]) == 2
+    assert "request not found" in capsys.readouterr().err
+
+
+def test_pin_moves_only_unsubmitted_requests_to_head(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = _pinned_repo(tmp_path)
+    monkeypatch.setattr(core, "find_repo_root", lambda: repo)
+    old = _commit_all(repo, "add the policy")
+    for name in ("a", "b", "sent"):
+        _write_pinned_request(repo, f"20260102-sweep-{name}", old)
+    requests = repo / "expctl" / "requests"
+    # A pin placeholder, CRLF, a comment, and look-alike lines in a string.
+    odd = requests / "20260102-sweep-b.toml"
+    odd_text = (
+        odd.read_text(encoding="utf-8")
+        .replace(f'commit = "{old}"', "commit = 'HEAD'  # locked before the run")
+        .replace('"Validation passes."', '"""\ncommit = "kept"\n"""')
+        .replace("\n", "\r\n")
+    )
+    odd.write_bytes(odd_text.encode("utf-8"))
+    _fake_receipt(repo, "20260102-sweep-sent")
+    _commit_all(repo, "add the requests")
+    (repo / "train.py").write_text("print(1)\n", encoding="utf-8")
+
+    # Uncommitted code is refused, edited requests are not.
+    odd.write_bytes(odd_text.replace("Example sweep", "New title").encode("utf-8"))
+    assert core.main(["pin", "sweep-*"]) == 2
+    error = capsys.readouterr().err
+    assert "train.py" in error and "sweep-b" not in error
+    head = _commit_all(repo, "add training code")
+    odd.write_bytes(odd_text.encode("utf-8"))
+
+    assert core.main(["pin", "sweep-*"]) == 0
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert payload["commit"] == head and payload["failed"] == []
+    assert [item["previous_commit"] for item in payload["pinned"]] == [old, "HEAD"]
+    assert "skipped 1 not waiting to be submitted: 20260102-sweep-sent" in captured.err
+    branch = _git(repo, "symbolic-ref", "--short", "HEAD")
+    assert odd.read_bytes().decode("utf-8") == odd_text.replace(
+        "commit = 'HEAD'", f'commit = "{head}"'
+    ).replace('branch = "main"', f'branch = "{branch}"')
+    assert old in (requests / "20260102-sweep-sent.toml").read_text(encoding="utf-8")
+
+    # Naming a submitted request is an error, and pinning again changes nothing.
+    assert core.main(["pin", "sweep-sent"]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == "" and "already submitted" in captured.err
+    assert "expctl new <name> --from 20260102-sweep-sent" in captured.err
+    config = load_config(repo)
+    again = core.pin_requests(repo, config, ["20260102-sweep-a"])
+    assert again["pinned"][0]["changed"] is False
+    assert "unchanged" in core._render_pin_result(again, selection=["sweep-a"])
+
+
+def test_pin_leaves_a_request_it_cannot_edit_safely(tmp_path: Path) -> None:
+    repo = _pinned_repo(tmp_path)
+    commit = _commit_all(repo, "add the policy")
+    config = load_config(repo)
+    path = repo / "expctl" / "requests" / "20260102-inline.toml"
+    text = EXAMPLE_REQUEST.replace(EXAMPLE_ID, "20260102-inline")
+    code = text[text.index("[code]") : text.index("[slurm]")]
+    inline = f'code = {{branch = "main", commit = "{ZERO_COMMIT}", worktree = "w"}}\n'
+    path.write_text(inline + text.replace(code, ""), encoding="utf-8")
+
+    result = core.pin_requests(repo, config, ["20260102-inline"])
+
+    assert result["pinned"] == []
+    assert "edit it by hand" in result["failed"][0]["error"]
+    assert commit not in path.read_text(encoding="utf-8")
+
+
+def test_close_ends_an_experiment_and_undo_reopens_it(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # `commit = "HEAD"` never was a valid request, so it can only be closed.
+    repo = _example_repo(tmp_path, EXAMPLE_REQUEST.replace(ZERO_COMMIT, "HEAD"))
+    config = load_config(repo)
+    monkeypatch.setattr(core, "find_repo_root", lambda: repo)
+    _write_pinned_request(repo, "20260102-metric", ZERO_COMMIT)
+    _collected_receipt(repo, "20260102-metric")
+    assert core.main(["validate", "--all"]) == 2
+    capsys.readouterr()
+
+    with pytest.raises(SystemExit):
+        core.main(["close", "example"])
+    capsys.readouterr()
+    assert core.main(["close", "example", "--reason", "  "]) == 2
+    assert "non-empty --reason" in capsys.readouterr().err
+    assert core.main(["close", "*", "--reason", "换成新的方案"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert [(item["experiment_id"], item["status"]) for item in payload["closed"]] == [
+        (EXAMPLE_ID, "requested"),
+        ("20260102-metric", "collected"),
+    ]
+    record_text = core.closure_path(repo, config, EXAMPLE_ID).read_text("utf-8")
+    assert "换成新的方案" in record_text
+    assert json.loads(record_text)["closed_by"]
+
+    rows = core.list_requests(repo, config)
+    assert [(row["status"], row["title"]) for row in rows] == [
+        ("closed", "Example sweep"),
+        ("closed", "Example sweep"),
+    ]
+    validation = core.validate_requests(repo, config)
+    assert validation["invalid"] == []
+    assert validation["closed"] == [EXAMPLE_ID, "20260102-metric"]
+    assert core._render_validate_batch_result(validation).startswith(
+        "VALIDATED 2 REQUESTS: 0 VALID, 0 INVALID, 2 CLOSED\n"
+    )
+    result = core.overview(repo, config)
+    assert result["experiments"] == [] and result["closed"] == 2
+    assert "every experiment is closed." in core._render_overview(result)
+    assert core.requested_experiment_ids(repo, config) == []
+
+    assert core.main(["close", "example", "--reason", "again"]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == "" and "already closed" in captured.err
+    state = core._stored_request_state(repo, config, "20260102-metric")
+    assert state["closed_reason"] == "换成新的方案"
+    assert core._status_state(status_request(repo, config, "20260102-metric")) == (
+        "CLOSED"
+    )
+
+    assert core.main(["close", "*", "--undo"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert [item["status"] for item in payload["reopened"]] == [
+        "requested",
+        "collected",
+    ]
+    assert not core.result_dir(repo, config, EXAMPLE_ID).exists()
+    assert core.main(["close", "example", "--undo"]) == 2
+    assert "is not closed" in capsys.readouterr().err
+
+
+def test_closed_requests_are_neither_submitted_nor_collected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _example_repo(tmp_path)
+    config = load_config(repo)
+    _disable_collection_lock(monkeypatch)
+    monkeypatch.setattr(core, "_validate_request_git", lambda *args, **kwargs: 4)
+    core.close_requests(repo, config, [EXAMPLE_ID], reason="superseded")
+
+    with pytest.raises(ExpctlError, match=r"closed \(superseded\).*--undo"):
+        submit_request(
+            repo,
+            config,
+            EXAMPLE_ID,
+            dry_run=True,
+            skip_node_check=False,
+            worktree_root=None,
+        )
+    with pytest.raises(ExpctlError, match="closed"):
+        status_request(repo, config, EXAMPLE_ID)
+    pinned = core._pattern_applies(repo, config, "pin", EXAMPLE_ID)
+    assert pinned is False
+
+    core.reopen_requests(repo, config, [EXAMPLE_ID])
+    _collectable_receipt(repo, tmp_path / "worktree")
+    monkeypatch.setattr(core, "_queue_status", lambda *args: [])
+    monkeypatch.setattr(
+        core, "_scheduler_status", lambda *args: {"state": "FAILED", "jobs": []}
+    )
+    closed = core.close_requests(repo, config, [EXAMPLE_ID], reason="lost cause")
+    assert closed["closed"][0]["status"] == "FAILED"
+    assert "results were not collected" in closed["closed"][0]["warning"]
+    assert core.uncollected_experiment_ids(repo, config) == []
+    with pytest.raises(ExpctlError, match=r"closed \(lost cause\)"):
+        core.collect_request(repo, config, EXAMPLE_ID)
+
+
+def test_close_refuses_a_running_job_and_warns_about_one_it_cannot_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _example_repo(tmp_path)
+    config = load_config(repo)
+    for name in ("elsewhere", "lost", "broken"):
+        _write_pinned_request(repo, f"20260102-{name}", ZERO_COMMIT)
+    _fake_receipt(repo, EXAMPLE_ID)
+    _fake_receipt(repo, "20260102-elsewhere").write_text(
+        json.dumps(
+            {
+                "backend": "local",
+                "hostname": "retired-vm",
+                "job_id": "local-1",
+                "status": "submitted",
+            }
+        ),
+        encoding="utf-8",
+    )
+    _submitted_receipt(repo, "20260102-lost", worktree=tmp_path, job_id=None)
+    _fake_receipt(repo, "20260102-broken").write_text("{", encoding="utf-8")
+    monkeypatch.setattr(
+        core,
+        "_queue_status",
+        lambda *args: [{"job": "123", "state": "RUNNING", "reason": "None"}],
+    )
+
+    result = core.close_requests(
+        repo,
+        config,
+        [EXAMPLE_ID, "20260102-elsewhere", "20260102-lost", "20260102-broken"],
+        reason="machine is gone",
+    )
+
+    assert [item["experiment_id"] for item in result["failed"]] == [EXAMPLE_ID]
+    assert f"expctl cancel {EXAMPLE_ID}" in result["failed"][0]["error"]
+    warnings = {item["experiment_id"]: item["warning"] for item in result["closed"]}
+    assert "retired-vm" in warnings["20260102-elsewhere"]
+    assert "no job ID" in warnings["20260102-lost"]
+    assert "cannot be read" in warnings["20260102-broken"]
+    human = core._render_close_result(result, selection=["*"])
+    assert human.startswith("CLOSED 3 OF 4 EXPERIMENTS\n")
+    assert "expctl close '*' --undo" in human
+    # The scheduler could not be asked, which is not the same as running.
+    monkeypatch.setattr(
+        core,
+        "_queue_status",
+        lambda *args: (_ for _ in ()).throw(ExpctlError("no squeue")),
+    )
+    monkeypatch.setattr(
+        core,
+        "_scheduler_status",
+        lambda *args: (_ for _ in ()).throw(ExpctlError("no sacct")),
+    )
+    result = core.close_requests(repo, config, [EXAMPLE_ID], reason="account expired")
+    assert "could not be checked" in result["closed"][0]["warning"]
+
+
+def test_a_closed_experiment_releases_a_worktree_it_cannot_be_checked_for(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _example_repo(tmp_path)
+    config = load_config(repo)
+    worktree = tmp_path / "shared-worktree"
+    receipt = _submitted_receipt(
+        repo, EXAMPLE_ID, worktree=worktree.resolve(), job_id="local-1"
+    )
+    payload = json.loads(receipt.read_text(encoding="utf-8"))
+    payload.update(backend="local", hostname="retired-vm")
+    receipt.write_text(json.dumps(payload), encoding="utf-8")
+
+    def check() -> None:
+        core._check_worktree_available(repo, config, worktree, "20260102-rerun")
+
+    def claims() -> list[str]:
+        return core._other_uncollected_worktree_claims(
+            repo, config, worktree, "20260102-rerun"
+        )
+
+    with pytest.raises(ExpctlError, match="retired-vm"):
+        check()
+    assert claims() == [EXAMPLE_ID]
+
+    core.close_requests(repo, config, [EXAMPLE_ID], reason="machine is gone")
+    check()
+    assert claims() == []
+
+    # A job that can be checked from here still holds it while it runs.
+    monkeypatch.setattr(core, "_local_host_error", lambda receipt: None)
+    monkeypatch.setattr(core, "_local_process_running", lambda *args: True)
+    with pytest.raises(ExpctlError, match="still used by"):
+        check()
+
+
+def test_a_report_without_a_receipt_marks_a_run_outside_expctl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _example_repo(tmp_path)
+    config = load_config(repo)
+    monkeypatch.setattr(core, "_validate_request_git", lambda *args, **kwargs: 4)
+    _write_report(repo, EXAMPLE_ID)
+
+    assert [row["status"] for row in core.list_requests(repo, config)] == ["reviewed"]
+    assert core.overview(repo, config)["experiments"] == []
+    assert core.requested_experiment_ids(repo, config) == []
+    assert core.validate_requests(repo, config)["submitted"] == [EXAMPLE_ID]
+    for dry_run in (True, False):
+        with pytest.raises(ExpctlError, match="run without expctl"):
+            submit_request(
+                repo,
+                config,
+                EXAMPLE_ID,
+                dry_run=dry_run,
+                skip_node_check=False,
+                worktree_root=None,
+            )
+    assert not (core.result_dir(repo, config, EXAMPLE_ID) / "receipt.json").exists()
+
+    rerun = rerun_request(repo, config, EXAMPLE_ID)
+    assert rerun["experiment_id"] == f"{EXAMPLE_ID}-r2"
+    assert core.requested_experiment_ids(repo, config) == [f"{EXAMPLE_ID}-r2"]
+
+
+def test_report_required_decides_whether_collected_is_finished(tmp_path: Path) -> None:
+    repo = _example_repo(tmp_path)
+    _collected_receipt(repo, EXAMPLE_ID)
+    result = core.overview(repo, load_config(repo))
+    assert [row["stage"] for row in result["experiments"]] == ["report"]
+
+    policy = repo / "expctl.toml"
+    text = policy.read_text(encoding="utf-8")
+    policy.write_text(text + "\n[report]\nrequired = false\n", encoding="utf-8")
+    config = load_config(repo)
+    result = core.overview(repo, config)
+    assert result["experiments"] == [] and result["collected"] == 1
+    assert "every experiment is collected." in core._render_overview(result)
+    assert "every experiment is reviewed, closed or collected." in (
+        core._render_overview({**result, "reviewed": 2, "closed": 1})
+    )
+    assert core._pattern_applies(repo, config, "close", EXAMPLE_ID) is False
+    mixed = {**result, "experiments": [{"id": "a", "status": "b", "next": "c"}]}
+    assert "1 closed, 1 collected experiments not shown: expctl list --status" in (
+        core._render_overview({**mixed, "closed": 1})
+    )
+
+    policy.write_text(text + '\n[report]\nrequired = "no"\n', encoding="utf-8")
+    with pytest.raises(ExpctlError, match="report.required must be true or false"):
+        load_config(repo)

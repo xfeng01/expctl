@@ -95,6 +95,14 @@ expctl doctor --backend slurm
 
    若工作树存在未提交改动，`new` 默认拒绝创建，因为这些内容不属于固定的 `HEAD`。应先提交或暂存；只有明确接受该风险时才使用 `--allow-dirty`。
 
+   提交作业之前又改了代码时，先提交代码，再把请求重新固定到当前 `HEAD`：
+
+   ```bash
+   expctl pin 'lr-*'
+   ```
+
+   `pin` 只改 `code.commit` 和 `code.branch`，文件其余内容一个字节都不动；已有回执的请求不会被修改。工作树里除请求文件以外还有未提交改动时会拒绝，`--allow-dirty` 可以跳过。
+
 3. 编辑生成的请求，填写实验问题、判定规则、输出和指标，并且只保留 `[slurm]` 或 `[local]` 其中一种后端，然后验证：
 
    ```bash
@@ -174,7 +182,7 @@ expctl submit <id> --backend local
 
 ## 五、提交、查看和收集
 
-不确定下一步该做什么时，直接运行不带子命令的 `expctl`。它按 `list` 的方式刷新状态，列出所有还没有 `reviewed` 的实验，并给出每个实验下一步要执行的命令：
+不确定下一步该做什么时，直接运行不带子命令的 `expctl`。它按 `list` 的方式刷新状态，列出所有还没有结束的实验（既没有 `reviewed` 也没有 `closed`），并给出每个实验下一步要执行的命令：
 
 ```text
 OPEN EXPERIMENTS
@@ -293,6 +301,23 @@ expctl clean <id>
 
 `clean` 重新核对回执、固定提交、仓库归属和工作树内容，只允许 `collected` 回执，并拒绝仍被未收集 rerun 使用的 worktree。它只删除 worktree，不删除结果证据；共享目录的符号链接目标不会被删除。与 `logs`、`collect` 一样，它直接使用回执记录的 worktree，无需重复传入提交时的 `--worktree-root`。
 
+不会再继续的实验用 `close` 了结，例如从未提交、已被新方案取代，或所在机器已经停用：
+
+```bash
+expctl close <id>... --reason "所在的 VM 已停用"
+expctl close <id>... --undo
+```
+
+`close` 只写入 `results/<id>/closed.json`，记录原因、操作者和时间，不改动请求、回执和已有证据。之后 `list` 显示 `closed`，`expctl`、`submit --all` 和 `collect --all` 不再处理它；请求本身无效时，`validate --all` 也不再报错。确知仍在排队或运行的作业必须先 `cancel`；在本机查不到状态的作业只给出警告，以你的判断为准，并且不再占用它的 worktree 路径。`--undo` 重新打开。`close` 在 Windows 上也能用。
+
+一次了结所有无效请求：
+
+```bash
+expctl list --all --status invalid --tsv | cut -f1 | xargs expctl close --reason "从未提交"
+```
+
+`closed.json` 要像回执一样提交并推送；其他机器拉到它、并且装的 expctl 已经有 `close` 命令，才知道这个实验已经了结。
+
 ## 六、请求文件参考
 
 请求必须且只能包含 `[slurm]` 或 `[local]` 之一；不能同时包含，也不能都省略。
@@ -345,6 +370,9 @@ create_missing = ["runs", "logs"]
 
 [worktree]
 root = ".."
+
+[report]
+required = true
 ```
 
 - `paths.root`：请求、结果和模板的仓库相对目录。
@@ -354,6 +382,7 @@ root = ".."
 - `runtime.shared_dirs`：从主工作树链接到实验 worktree 的顶层目录名。源目录不存在时跳过。
 - `runtime.create_missing`：提交前可在主工作树中自动创建的共享目录，必须是 `shared_dirs` 的子集。
 - `worktree.root`：实验 worktree 的父目录；相对路径以仓库根目录为基准。`expctl.toml` 由所有人共享，若某台机器需要放到别处（例如集群的 scratch 文件系统），设置环境变量 `EXPCTL_WORKTREE_ROOT` 即可在本机覆盖它（支持 `~`）；`submit --worktree-root` 仍可单次覆盖两者，`doctor` 会显示当前生效的目录。
+- `report.required`：收集之后是否还需要 `report.md`，默认 `true`。结论记在别处的仓库可设为 `false`，不带子命令的 `expctl` 就把 `collected` 视为已结束。
 
 SLURM 节点预算按以下方式计算：`RUNNING`、`COMPLETING`、`CONFIGURING`、`SUSPENDED` 和 `RESIZING` 作业按实际节点名去重，`PENDING` 作业按 `squeue` 报告的节点数累加，再加上请求中的 `slurm.max_concurrent_nodes`（未声明时使用脚本推导出的节点数）。数组任务使用 `squeue -r` 展开，因此该检查有意偏保守。expctl 会在同一 Git checkout 内串行化预算查询和 `sbatch`，但不同 clone 或人工提交之间的硬上限仍应由 SLURM QOS/account 策略保证。`--skip-node-check` 仅适用于 SLURM，并且只应在操作者明确授权后使用。
 
@@ -361,30 +390,35 @@ SLURM 节点预算按以下方式计算：`RUNNING`、`COMPLETING`、`CONFIGURIN
 
 | 命令 | 作用 |
 |---|---|
-| `expctl` | 列出所有还没有 `reviewed` 的实验及各自的下一步命令；重定向时输出 JSON |
+| `expctl` | 列出所有还没有结束的实验及各自的下一步命令；重定向时输出 JSON |
 | `expctl init` | 补齐配置和 `paths.root` 指定的目录结构 |
 | `expctl doctor [--backend local\|slurm] [--cluster] [--json]` | 检查仓库和两个后端；选择 `--backend` 后对应检查计入退出码，`--cluster` 是 SLURM 别名 |
 | `expctl new <id> [--from <id>] [--title <text>] [--allow-dirty] [--json]` | 从模板（或用 `--from` 从已有请求）创建请求并固定当前 `HEAD`；只写短名时自动加当天日期；默认拒绝未提交改动 |
 | `expctl list [--table\|--tsv\|--json] [-l\|--long] [--status <states>] [--sort newest\|oldest] [--limit <n>\|--all] [--no-color]` | 列出请求及实时状态；默认数量可由 `display.list_limit` 配置，`--all` 显示全部；`--long` 增加后端、作业号、提交时间和执行主机列 |
-| `expctl validate <id> [--json]` | 验证请求、固定提交和作业脚本策略 |
+| `expctl pin <id>... [--allow-dirty] [--json]` | 把还没有提交的请求重新固定到当前 `HEAD` |
+| `expctl validate <id>... [--json]` | 验证请求、固定提交和作业脚本策略 |
 | `expctl validate --all [--json]` | 校验全部请求并列出无效项；有无效请求时退出码非零，适合 CI |
 | `expctl show <id> [--json]` | 终端下显示请求摘要（问题、判定规则、代码、后端、输出、已记录状态和下一步）；重定向或 `--json` 时输出 JSON |
-| `expctl submit <id> [--json]` | 准备 worktree，并通过请求声明的后端启动作业 |
+| `expctl submit <id>... [--json]` | 准备 worktree，并通过请求声明的后端启动作业 |
 | `expctl submit <id> --backend local\|slurm` | 覆盖请求声明的后端；`--backend local` 在本机运行 `[slurm]` 请求的脚本 |
 | `expctl submit <id> --dry-run` | 验证并预览提交，不创建资源或启动作业 |
 | `expctl submit <id> --worktree-root <dir>` | 本次提交使用指定的 worktree 父目录 |
 | `expctl submit <id> --allow-login-node` | 在看起来像 SLURM 登录节点的主机上仍然启动本机作业 |
 | `expctl submit --all [--dry-run] [--json]` | 按 ID 从旧到新提交所有还没有回执的请求；单个失败不影响其余请求 |
-| `expctl status <id> [--watch [<seconds>]] [--json]` | 查询一次状态，或按所选后端定时刷新直到终态 |
+| `expctl status <id>... [--watch [<seconds>]] [--json]` | 查询一次状态，或定时刷新直到终态；多个请求时每个一行 |
 | `expctl logs <id> [--tail <n>] [--follow] [--worktree-root <dir>]` | 查看运行中或已收集的日志；默认显示末尾 100 行 |
 | `expctl cancel <id> [--reason <text>] [--dry-run] [--json]` | 预览或执行后端取消，并在回执中记录审计信息 |
-| `expctl collect <id> [--worktree-root <dir>] [--json]` | 复制日志、提取指标并更新回执；默认使用回执记录的 worktree |
+| `expctl collect <id>... [--worktree-root <dir>] [--json]` | 复制日志、提取指标并更新回执；默认使用回执记录的 worktree |
 | `expctl collect --all [--worktree-root <dir>] [--json]` | 按 ID 从旧到新收集所有尚未收集的回执；未结束的作业跳过，单个失败不影响其余请求 |
+| `expctl close <id>... --reason <text> [--json]` | 了结不会再继续的实验并记录原因 |
+| `expctl close <id>... --undo [--json]` | 重新打开已了结的实验 |
 | `expctl clean <id> [--dry-run] [--worktree-root <dir>] [--json]` | 结果收集后验证并删除 detached worktree，不删除结果证据 |
 | `expctl report <id> [--json]` | 从请求、回执和指标生成 `results/<id>/report.md` 骨架；已存在时拒绝覆盖 |
 | `expctl rerun <id> [--as <new-id>] [--reason <text>] [--json]` | 把已提交的请求复制为新 ID（默认 `<id>-r2`、`-r3`……），写入 `rerun_of`，供再次提交；commit 和 worktree 不变 |
 
 所有指向已有请求的 `<id>` 都可以简写：写日期之后的短名（如 `20260829-cross-probe` 写成 `cross-probe`），或写 ID 中任意一段只匹配一个请求的片段；`@` 表示按 `list` 顺序最新的请求。匹配到多个请求时会报错并列出候选；展开结果会打印到 stderr，例如 `expctl: cross-probe -> 20260829-cross-probe`。PowerShell 中需写成 `'@'`。
+
+表中写作 `<id>...` 的命令可以一次接受多个 ID，也接受带 `*`、`?`、`[...]` 的通配符。通配符同时匹配短名和完整 ID，所以 `'e86-*'` 和 `'202611*'` 都可以；要加引号，避免被 shell 展开。它按 ID 从旧到新，只选中该命令能处理的请求，并在 stderr 列出跳过了哪些：`collect 'e86-*'` 只选已提交、未收集的请求，因此可以反复执行直到全部收完。直接写出的 ID 不会被跳过，处理不了就报错。多个 ID 或通配符的输出与 `--all` 相同：按给出的顺序逐个处理，单个失败不影响其余请求，有任何失败时退出码为非零。
 
 `expctl list` 显示的标准状态：
 
@@ -396,13 +430,14 @@ submission_unknown  后端结果不确定，必须人工对账且不能自动重
 submitted  已生成回执
 cancel_requested  已请求后端取消，等待确认终态
 collected  已执行 collect
-reviewed   已收集且 results/<id>/report.md 存在
+reviewed   results/<id>/report.md 存在，且已收集或没有回执（不经 expctl 跑的）
+closed     已用 expctl close 了结
 invalid    请求验证失败、仍含模板占位符，或回执不是有效的 JSON
 ```
 
 `list` 会临时用大写的实时状态替换 `submitted`。SLURM 可显示 `PENDING`、`RUNNING`、`COMPLETING`、`COMPLETED`、`FAILED`、`CANCELLED`、`TIMEOUT`、`OUT_OF_MEMORY` 或数组任务的 `MIXED`；local 显示 `RUNNING`、`COMPLETED`、`FAILED` 或 `CANCELLED`。需要详情时使用 `expctl status <id>`。
 
-`reviewed` 只看 `report.md` 是否存在，回执不会为它写入任何字段；结论本身仍由操作者写在 `report.md` 或项目自己的实验记录里。
+`reviewed` 只看 `report.md` 是否存在，回执不会为它写入任何字段。有报告而没有回执的请求视为不经 expctl 跑完的实验，`submit` 会拒绝再跑一遍；要重跑用 `expctl rerun`。结论本身仍由操作者写在 `report.md` 或项目自己的实验记录里。
 
 ## 九、异常处理与自动化约定
 
