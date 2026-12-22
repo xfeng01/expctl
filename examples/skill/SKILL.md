@@ -25,8 +25,9 @@ weaken the repository's own cluster and branch rules here.
 - To inspect the queue, run `expctl list`, then `show` or `validate` the
   selected request. Report invalid or ambiguous requests instead of guessing.
   Bare `expctl` prints a JSON object whose `experiments` rows name each open
-  request's `stage` and suggested `next` command; treat `next` as a pointer,
-  not as permission, so the rules below still apply to every submission.
+  request's `stage` and its `next` step, a command or a short explanation;
+  treat `next` as a pointer, not as permission, so the rules below still apply
+  to every submission.
 - To submit, first identify the request's `slurm` or `local` backend and show
   the operator the pinned commit, script, runtime requirements, backend
   settings, and `--dry-run` output. An explicit request to consume compute
@@ -83,6 +84,11 @@ weaken the repository's own cluster and branch rules here.
   and request a new ID or an explicit rerun decision.
 - Preparing result files does not authorize committing, pushing, merging, or
   updating the scientific journal. Perform those actions only when requested.
+  The exception is `push_results = true` under `[git]` in `expctl.toml`: the
+  repository then has `submit`, `cancel`, and `collect` push the receipt, logs,
+  and metrics themselves. Report a warning that a push failed, but do not submit
+  the experiment again because of it. Pass `--no-push` when the operator does
+  not want results pushed or a log may contain sensitive output.
 
 ## Adapting this template
 

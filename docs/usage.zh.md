@@ -71,7 +71,7 @@ expctl doctor --backend slurm
 
 `doctor` 分别报告仓库、local 和 SLURM 是否可用；local 部分还会检查本机是否像 SLURM 登录节点，并列出本机 GPU 及其占用情况。默认只有仓库检查影响退出码；`--backend local` 或 `--backend slurm` 会要求对应后端可用。旧的 `--cluster` 等价于 `--backend slurm`。使用 `--json` 可供脚本读取。
 
-将 `expctl.toml`、请求、模板和结果元数据纳入版本控制。不要提交数据集、模型权重、缓存或密钥。expctl 只读写文件，不会自动执行 `git add`、`git commit` 或 `git push`。
+将 `expctl.toml`、请求、模板和结果元数据纳入版本控制。不要提交数据集、模型权重、缓存或密钥。expctl 默认只读写文件，不会自动执行 `git add`、`git commit` 或 `git push`；只有把 `git.push_results` 设为 `true`，它才会提交并推送自己记录的结果文件（见[自动推送结果](#自动推送结果)）。
 
 ## 三、创建并发布实验请求
 
@@ -197,7 +197,29 @@ EXPERIMENT ID      STATUS     NEXT
 Every command, by workflow stage: expctl --help
 ```
 
-各行按阶段排列：待提交、排队或运行中、已结束待收集、只能在别的机器上查看的作业、已收集待写报告，最后是需要人工处理的（请求无效、回执无法读取、提交没有确认的作业号）。在另一台主机上运行的 local 作业会写出那台主机（`On gpu-server: expctl status decoder`）；在没有 `squeue` 和 `sacct` 的机器上看到的 SLURM 作业则指向集群（`On the cluster: ...`）。命令里用短名指代请求，只有和其他请求重名时才写完整 ID；同一阶段有多个请求时，还会给出 `expctl submit --all` 或 `expctl collect --all`。输出到管道或文件时是 JSON，每行带 `stage` 和 `next` 字段，阶段依次为 `submit`、`running`、`collect`、`elsewhere`、`report`、`attention`。`expctl --help` 按工作流阶段分组列出全部命令。
+在跑不了这些请求的机器上（例如作者自己的电脑），同一条命令显示的是交接进展到了哪一步：
+
+```text
+20261015-warmup    requested  Commit and push it; others cannot see this version yet
+20261014-lr-sweep  requested  Waiting to be submitted on the cluster, 14 h so far
+20261012-decoder   submitted  george submitted job 53115 3 h ago; check it on the cluster
+```
+
+各行按阶段排列：
+
+| 阶段 | 含义 |
+| --- | --- |
+| `share` | 请求还没提交到 Git 或还没推送，别人看不到；本机又跑不了它 |
+| `pull` | 上游分支已有更新的回执，先 `git pull` |
+| `submit` | 可以在本机提交 |
+| `running` | 排队或运行中 |
+| `collect` | 已结束，待收集 |
+| `waiting` | 等别的机器提交，并写出已等多久 |
+| `elsewhere` | 已提交，只能在别的机器上查看 |
+| `report` | 已收集，待写报告 |
+| `attention` | 需要人工处理：请求无效、回执无法读取、提交没有确认的作业号 |
+
+`[slurm]` 请求要在有 `sbatch` 的机器上提交，`[local]` 请求可以在任意 Linux 主机上提交。别人能看到什么，是按最近一次 `git fetch` 的结果判断的，`expctl` 不会为此联网；上游分支有本机没拉的提交时会另外提示。命令里用短名指代请求，只有和其他请求重名时才写完整 ID；同一阶段有多个请求时，还会给出 `expctl submit --all` 或 `expctl collect --all`。输出到管道或文件时是 JSON，每行带 `stage` 和 `next` 字段。`expctl --help` 按工作流阶段分组列出全部命令。
 
 在执行主机上的项目仓库中运行：
 
@@ -209,13 +231,13 @@ expctl submit <id> --dry-run
 expctl submit <id>
 ```
 
-同一个仓库在多台机器上跑实验时（例如有时在集群上、有时在自己的工作站上），`submit` 返回后立刻提交并推送回执：
+`submit` 返回后立刻提交并推送回执，这样作者能看到作业，别的机器也不会重复提交（打开[自动推送](#自动推送结果)后，`submit` 会自己完成这一步）：
 
 ```bash
 git add expctl/results && git commit -m "Submit <id>" && git push
 ```
 
-expctl 只凭 `results/<id>/receipt.json` 判断请求是否已经提交过。另一台机器如果还没拉到这份回执，会把请求当成 `requested`，`expctl` 会建议提交，`submit --all` 也会把它再跑一遍。作业的状态、取消和收集都要在运行它的机器上执行；在别的机器上，`expctl` 会写明该去哪里，例如 `On gpu-server: expctl status <id>`。
+expctl 只凭 `results/<id>/receipt.json` 判断请求是否已经提交过。另一台机器如果还没拉到这份回执，会把请求当成 `requested`，`expctl` 会建议提交，`submit --all` 也会把它再跑一遍。作业的状态、取消和收集都要在运行它的机器上执行；在别的机器上，`expctl` 会写明是谁提交的、该去哪里看，例如 `george submitted job 53115 3 h ago; check it on the cluster`。
 
 `expctl submit --all` 会按 ID 从旧到新提交所有还没有回执的请求（即 `list` 中状态为 `requested` 的请求）。每个请求单独验证和提交：某个请求无效、节点预算不足或空闲 GPU 不够时只跳过该请求并记录错误，其余请求继续；有任何失败时退出码为非零。`--backend`、`--dry-run`、`--worktree-root`、`--skip-node-check` 和 `--allow-login-node` 同样适用于每个请求。
 
@@ -373,6 +395,9 @@ root = ".."
 
 [report]
 required = true
+
+[git]
+push_results = false
 ```
 
 - `paths.root`：请求、结果和模板的仓库相对目录。
@@ -383,6 +408,18 @@ required = true
 - `runtime.create_missing`：提交前可在主工作树中自动创建的共享目录，必须是 `shared_dirs` 的子集。
 - `worktree.root`：实验 worktree 的父目录；相对路径以仓库根目录为基准。`expctl.toml` 由所有人共享，若某台机器需要放到别处（例如集群的 scratch 文件系统），设置环境变量 `EXPCTL_WORKTREE_ROOT` 即可在本机覆盖它（支持 `~`）；`submit --worktree-root` 仍可单次覆盖两者，`doctor` 会显示当前生效的目录。
 - `report.required`：收集之后是否还需要 `report.md`，默认 `true`。结论记在别处的仓库可设为 `false`，不带子命令的 `expctl` 就把 `collected` 视为已结束。
+- `git.push_results`：`submit`、`cancel`、`collect` 之后是否自动提交并推送它们记录的结果，默认 `false`。
+
+### 自动推送结果
+
+请求由别人来跑时，回执和结果要等对方推送之后才能看到。把 `git.push_results` 设为 `true`，这一步就由 expctl 完成：`submit`、`cancel`、`collect` 结束后，把回执、日志、指标和 local 作业的退出状态提交并推送到当前分支的上游分支。报告、`closed.json` 和请求文件仍由人来推送。`expctl collect --all` 会跳过没跑完的作业，所以对方可以定时运行它。
+
+- 只推送这些文件。已暂存的改动、未提交的编辑和其他没推送的提交都保持原样；即使上游分支有了新提交，工作区里的文件也不会变，这时结果以一个合并提交的形式进入上游。
+- 推送失败只给出警告，因为作业本身不受影响；下一次 `submit`、`cancel` 或 `collect` 会再试。
+- 如果上游已经有同一请求的另一次提交的回执，绝不会覆盖它，而是报告是谁提交的。
+- 日志在推送前没有人看过，作业可能打印密钥时不要打开。被 `.gitignore` 排除的文件不会推送。
+- `--no-push` 可以跳过一次；`expctl doctor` 会显示结果将推送到哪里。
+- 对方需要有推送权限，并安装支持这个设置的 expctl；旧版本会忽略它，什么也不推送。
 
 SLURM 节点预算按以下方式计算：`RUNNING`、`COMPLETING`、`CONFIGURING`、`SUSPENDED` 和 `RESIZING` 作业按实际节点名去重，`PENDING` 作业按 `squeue` 报告的节点数累加，再加上请求中的 `slurm.max_concurrent_nodes`（未声明时使用脚本推导出的节点数）。数组任务使用 `squeue -r` 展开，因此该检查有意偏保守。expctl 会在同一 Git checkout 内串行化预算查询和 `sbatch`，但不同 clone 或人工提交之间的硬上限仍应由 SLURM QOS/account 策略保证。`--skip-node-check` 仅适用于 SLURM，并且只应在操作者明确授权后使用。
 
@@ -399,17 +436,17 @@ SLURM 节点预算按以下方式计算：`RUNNING`、`COMPLETING`、`CONFIGURIN
 | `expctl validate <id>... [--json]` | 验证请求、固定提交和作业脚本策略 |
 | `expctl validate --all [--json]` | 校验全部请求并列出无效项；有无效请求时退出码非零，适合 CI |
 | `expctl show <id> [--json]` | 终端下显示请求摘要（问题、判定规则、代码、后端、输出、已记录状态和下一步）；重定向或 `--json` 时输出 JSON |
-| `expctl submit <id>... [--json]` | 准备 worktree，并通过请求声明的后端启动作业 |
+| `expctl submit <id>... [--no-push] [--json]` | 准备 worktree，并通过请求声明的后端启动作业 |
 | `expctl submit <id> --backend local\|slurm` | 覆盖请求声明的后端；`--backend local` 在本机运行 `[slurm]` 请求的脚本 |
 | `expctl submit <id> --dry-run` | 验证并预览提交，不创建资源或启动作业 |
 | `expctl submit <id> --worktree-root <dir>` | 本次提交使用指定的 worktree 父目录 |
 | `expctl submit <id> --allow-login-node` | 在看起来像 SLURM 登录节点的主机上仍然启动本机作业 |
-| `expctl submit --all [--dry-run] [--json]` | 按 ID 从旧到新提交所有还没有回执的请求；单个失败不影响其余请求 |
+| `expctl submit --all [--dry-run] [--no-push] [--json]` | 按 ID 从旧到新提交所有还没有回执的请求；单个失败不影响其余请求 |
 | `expctl status <id>... [--watch [<seconds>]] [--json]` | 查询一次状态，或定时刷新直到终态；多个请求时每个一行 |
 | `expctl logs <id> [--tail <n>] [--follow] [--worktree-root <dir>]` | 查看运行中或已收集的日志；默认显示末尾 100 行 |
-| `expctl cancel <id> [--reason <text>] [--dry-run] [--json]` | 预览或执行后端取消，并在回执中记录审计信息 |
-| `expctl collect <id>... [--worktree-root <dir>] [--json]` | 复制日志、提取指标并更新回执；默认使用回执记录的 worktree |
-| `expctl collect --all [--worktree-root <dir>] [--json]` | 按 ID 从旧到新收集所有尚未收集的回执；未结束的作业跳过，单个失败不影响其余请求 |
+| `expctl cancel <id> [--reason <text>] [--dry-run] [--no-push] [--json]` | 预览或执行后端取消，并在回执中记录审计信息 |
+| `expctl collect <id>... [--worktree-root <dir>] [--no-push] [--json]` | 复制日志、提取指标并更新回执；默认使用回执记录的 worktree |
+| `expctl collect --all [--worktree-root <dir>] [--no-push] [--json]` | 按 ID 从旧到新收集所有尚未收集的回执；未结束的作业跳过，单个失败不影响其余请求 |
 | `expctl close <id>... --reason <text> [--json]` | 了结不会再继续的实验并记录原因 |
 | `expctl close <id>... --undo [--json]` | 重新打开已了结的实验 |
 | `expctl clean <id> [--dry-run] [--worktree-root <dir>] [--json]` | 结果收集后验证并删除 detached worktree，不删除结果证据 |
@@ -448,4 +485,4 @@ invalid    请求验证失败、仍含模板占位符，或回执不是有效的
 - **作业不再需要**：先执行 `expctl cancel <id> --dry-run` 核对作业号，再正式取消；作业离开队列后仍应运行 `collect` 保存失败或取消证据。
 - **作业失败、超时或被抢占**：保留原回执和日志，在报告中记录失败原因。代码不需要改动时，运行方执行 `expctl rerun <id> --reason "..."`，再提交生成的新请求；需要改代码时由请求方发布固定新提交的新请求。任何情况下都不要删除回执重提。
 - **日志未找到**：核对作业是否结束、`outputs.log_glob` 是否包含正确的 `{job_id}` 位置，以及日志是否写在固定 worktree 中。
-- **自动化或 AI 操作**：先执行并审阅 `--dry-run`，再明确授权正式提交。expctl 不会自动重试、重新提交、提交 Git 变更或判定实验结论。
+- **自动化或 AI 操作**：先执行并审阅 `--dry-run`，再明确授权正式提交。expctl 不会自动重试、重新提交或判定实验结论；除非 `git.push_results` 为 `true`，也不会提交 Git 变更。

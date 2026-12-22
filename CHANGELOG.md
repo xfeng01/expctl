@@ -29,6 +29,22 @@
 - Added `report.required` to `expctl.toml` (default `true`). With `false`, the
   bare `expctl` overview counts a collected experiment as finished, for
   repositories that record conclusions elsewhere.
+- Added `git.push_results` to `expctl.toml` (default `false`). With `true`,
+  `submit`, `cancel`, and `collect` commit the receipt, logs, and metrics they
+  recorded and push them to the upstream of the checked-out branch, so the
+  author sees a job as soon as it is submitted. Nothing else is pushed, no file
+  in the checkout changes, and a receipt for another submission of the same
+  request is never replaced. A failed push only warns and is tried again by the
+  next of these commands. `--no-push` skips it once, and `doctor` shows where
+  results would go. Without the setting, expctl still never commits or pushes.
+- On a machine that cannot run a request, the bare `expctl` overview no longer
+  tells you to submit it. It says that the request still has to be committed or
+  pushed, or how long it has been waiting to be submitted (new stages `share`
+  and `waiting`). A job that only another machine can check now shows who
+  submitted it, its job ID, and how long ago, instead of a `status` command for
+  that machine. When the upstream branch has a newer receipt, the overview says
+  `git pull` (new stage `pull`), and it counts the commits this checkout lacks
+  (`upstream` and `behind` in its JSON).
 - The JSON of the bare `expctl` overview gained `closed` and `collected`
   counts, and that of `validate --all` a `closed` array.
 

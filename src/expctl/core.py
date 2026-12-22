@@ -125,6 +125,12 @@ root = ".."
 # to false when conclusions are recorded elsewhere, so that a bare `expctl`
 # counts a collected experiment as finished.
 required = true
+
+[git]
+# Whether submit, cancel, and collect also commit and push the receipt, logs,
+# and metrics they record, to the upstream of the checked-out branch. Nothing
+# else is pushed. Logs then leave the machine without anyone reading them first.
+push_results = false
 """
 
 STARTER_TEMPLATE = """\
@@ -338,6 +344,7 @@ class Config:
     worktree_root: str
     list_limit: int | None = None
     report_required: bool = True
+    push_results: bool = False
 
 
 def _run(
@@ -348,6 +355,7 @@ def _run(
     env: dict[str, str] | None = None,
     input: bytes | None = None,
     text: bool = True,
+    timeout: float | None = None,
 ) -> subprocess.CompletedProcess[Any]:
     try:
         result = subprocess.run(
@@ -358,11 +366,18 @@ def _run(
             capture_output=True,
             env=env,
             input=input,
+            timeout=timeout,
         )
     except FileNotFoundError as exc:
         raise ExpctlError(f"required command not found: {args[0]}") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise ExpctlError(
+            f"command gave no answer within {timeout:g} s ({' '.join(args)})"
+        ) from exc
     if check and result.returncode != 0:
         detail = result.stderr.strip() or result.stdout.strip()
+        if isinstance(detail, bytes):
+            detail = os.fsdecode(detail)
         raise ExpctlError(f"command failed ({' '.join(args)}): {detail}")
     return result
 
@@ -559,7 +574,15 @@ def load_config(repo: Path) -> Config:
         raise ExpctlError(f"{CONFIG_NAME} version must be 1")
 
     tables: dict[str, dict[str, Any]] = {}
-    for name in ("paths", "display", "scheduler", "runtime", "worktree", "report"):
+    for name in (
+        "paths",
+        "display",
+        "scheduler",
+        "runtime",
+        "worktree",
+        "report",
+        "git",
+    ):
         table = data.get(name, {})
         if not isinstance(table, dict):
             raise ExpctlError(f"[{name}] in {CONFIG_NAME} must be a table")
@@ -613,6 +636,10 @@ def load_config(repo: Path) -> Config:
     if not isinstance(report_required, bool):
         raise ExpctlError("report.required must be true or false")
 
+    push_results = tables["git"].get("push_results", False)
+    if not isinstance(push_results, bool):
+        raise ExpctlError("git.push_results must be true or false")
+
     return Config(
         root=data_root,
         required_script_lines=required_script_lines,
@@ -622,6 +649,7 @@ def load_config(repo: Path) -> Config:
         worktree_root=root,
         list_limit=list_limit,
         report_required=report_required,
+        push_results=push_results,
     )
 
 
@@ -1968,6 +1996,17 @@ def doctor_repo(repo: Path) -> dict[str, Any]:
             scope="execution",
         )
     )
+    if config is not None and config.push_results:
+        try:
+            push_ok, push_detail = True, f"to {_upstream(repo).name}"
+            _check_git_identity(repo)
+        except ExpctlError as exc:
+            push_ok, push_detail = False, str(exc)
+        checks.append(
+            _doctor_entry(
+                "Result push", push_ok, push_detail, scope="execution", required=False
+            )
+        )
     bash_path = shutil.which("bash")
     checks.append(
         _doctor_entry(
@@ -2252,17 +2291,19 @@ def _check_node_budget(repo: Path, config: Config, requested: int) -> dict[str, 
     }
 
 
+def _git_metadata_path(repo: Path, name: str) -> Path:
+    """Where expctl keeps a file of its own in this checkout's Git directory."""
+    path = Path(_git_text(repo, "rev-parse", "--git-path", name).strip())
+    return (path if path.is_absolute() else repo / path).resolve()
+
+
 @contextlib.contextmanager
 def _git_metadata_lock(repo: Path, name: str, purpose: str) -> Iterator[None]:
     if fcntl is None:
         raise ExpctlError(
             f"safe {purpose} locking requires POSIX fcntl; run on the execution host"
         )
-    lock_text = _git_text(repo, "rev-parse", "--git-path", name).strip()
-    lock_path = Path(lock_text)
-    if not lock_path.is_absolute():
-        lock_path = repo / lock_path
-    lock_path = lock_path.resolve()
+    lock_path = _git_metadata_path(repo, name)
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     try:
         with lock_path.open("a+b") as handle:
@@ -4796,6 +4837,380 @@ def collect_submitted(
     }
 
 
+# What submit, cancel, collect, and a local job's supervisor record. A report
+# and a closure are written by people, who also publish them.
+RECORDED_FILES = ("receipt.json", "local-status.json", "metrics.json", "logs")
+PUSH_ATTEMPTS = 5
+GIT_NETWORK_TIMEOUT = 300
+
+
+@dataclasses.dataclass(frozen=True)
+class Upstream:
+    """The remote branch that the checked-out branch follows."""
+
+    branch: str
+    remote: str
+    ref: str
+    tracking: str
+    name: str
+
+
+def _upstream(repo: Path) -> Upstream:
+    branch = _run(
+        ["git", "symbolic-ref", "--quiet", "--short", "HEAD"], cwd=repo, check=False
+    ).stdout.strip()
+    if not branch:
+        raise ExpctlError("no branch is checked out")
+    fields = ("remotename", "remoteref", "", "short")
+    layout = "%00".join(
+        f"%(upstream:{field})" if field else "%(upstream)" for field in fields
+    )
+    answer = _git_text(
+        repo, "for-each-ref", f"--format={layout}", f"refs/heads/{branch}"
+    ).strip("\n")
+    remote, ref, tracking, name = (answer.split("\0") + [""] * 4)[:4]
+    if not remote or remote == "." or not ref or not tracking:
+        raise ExpctlError(
+            f"branch {branch} follows no remote branch; set one with: "
+            f"git push -u origin {branch}"
+        )
+    return Upstream(branch, remote, ref, tracking, name)
+
+
+def _check_git_identity(repo: Path) -> None:
+    command = ["git", "var", "GIT_COMMITTER_IDENT"]
+    if _run(command, cwd=repo, check=False).returncode != 0:
+        raise ExpctlError(
+            "Git has no name and email to commit with; set them with: "
+            "git config user.name NAME, git config user.email EMAIL"
+        )
+
+
+def _is_ancestor(repo: Path, commit: str, other: str) -> bool:
+    command = ["git", "merge-base", "--is-ancestor", commit, other]
+    return _run(command, cwd=repo, check=False).returncode == 0
+
+
+def _git_names(repo: Path, *args: str) -> list[str]:
+    """The file names a NUL-separated Git listing prints."""
+    output = _run(["git", "--literal-pathspecs", *args], cwd=repo, text=False).stdout
+    return [os.fsdecode(name) for name in output.split(b"\0") if name]
+
+
+def _recorded_changes(
+    repo: Path, config: Config, experiment_ids: list[str]
+) -> tuple[dict[str, list[str]], list[str]]:
+    """Recorded files that HEAD lacks, by experiment, and those Git ignores."""
+    results = PurePosixPath(config.root) / "results"
+    if not experiment_ids:
+        return {}, []
+    paths = [
+        str(results / experiment_id / name)
+        for experiment_id in experiment_ids
+        for name in RECORDED_FILES
+    ]
+    changed = {
+        *_git_names(
+            repo, "diff", "--name-only", "--no-renames", "-z", "HEAD", "--", *paths
+        ),
+        *_git_names(
+            repo, "ls-files", "-z", "--others", "--exclude-standard", "--", *paths
+        ),
+    }
+    files: dict[str, list[str]] = {}
+    for name in sorted(changed):
+        if (repo / name).is_file():
+            experiment_id = PurePosixPath(name).relative_to(results).parts[0]
+            files.setdefault(experiment_id, []).append(name)
+    ignored = _git_names(
+        repo,
+        "ls-files",
+        "-z",
+        "--others",
+        "--ignored",
+        "--exclude-standard",
+        "--",
+        *paths,
+    )
+    return files, ignored
+
+
+def _update_index(
+    repo: Path, files: list[str], *, env: dict[str, str] | None = None
+) -> None:
+    _run(
+        ["git", "update-index", "--add", "-z", "--stdin"],
+        cwd=repo,
+        input=b"".join(os.fsencode(name) + b"\0" for name in files),
+        text=False,
+        env=env,
+    )
+
+
+def _commit_files(
+    repo: Path, parents: list[str], files: list[str], message: str
+) -> str:
+    """Commit these files on top of the first parent, without a checkout.
+
+    A separate index keeps whatever is staged or edited in the checkout out of
+    the commit. When the first parent already has the files and there is
+    nothing to merge, it is returned as is.
+    """
+    with tempfile.TemporaryDirectory(prefix="expctl-index-") as directory:
+        env = {**os.environ, "GIT_INDEX_FILE": str(Path(directory) / "index")}
+        _run(["git", "read-tree", parents[0]], cwd=repo, env=env)
+        _update_index(repo, files, env=env)
+        tree = _run(["git", "write-tree"], cwd=repo, env=env).stdout.strip()
+    if (
+        len(parents) == 1
+        and tree == _git_text(repo, "rev-parse", f"{parents[0]}^{{tree}}").strip()
+    ):
+        return parents[0]
+    parent_options = [option for parent in parents for option in ("-p", parent)]
+    return _git_text(repo, "commit-tree", tree, *parent_options, "-m", message).strip()
+
+
+def _foreign_receipt(
+    repo: Path, config: Config, experiment_id: str, commit: str
+) -> str | None:
+    """Describe the receipt a commit has for another submission of a request."""
+    path = result_dir(repo, config, experiment_id) / "receipt.json"
+    name = path.relative_to(repo).as_posix()
+    shown = _run(["git", "show", f"{commit}:{name}"], cwd=repo, check=False)
+    if shown.returncode != 0:
+        return None
+    try:
+        theirs = json.loads(shown.stdout)
+        ours = _load_receipt(path)
+    except (json.JSONDecodeError, ExpctlError):
+        return "a receipt that cannot be compared with the one here"
+    if not isinstance(theirs, dict):
+        return "a receipt that cannot be compared with the one here"
+    # Receipts written by hand or by early versions have no attempt ID.
+    key = "submission_attempt_id"
+    if key not in theirs or key not in ours:
+        key = "job_id"
+    if theirs.get(key) == ours.get(key):
+        return None
+    who, job_id = theirs.get("submitted_by"), theirs.get("job_id")
+    return (
+        "a receipt for another submission"
+        + (f" by {who}" if who else "")
+        + (f" (job {job_id})" if job_id else "")
+    )
+
+
+def _fetch_upstream(repo: Path, upstream: Upstream) -> str:
+    """Fetch the upstream branch and return its commit."""
+    _run(
+        [
+            "git",
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--recurse-submodules=no",
+            upstream.remote,
+            upstream.ref,
+        ],
+        cwd=repo,
+        env=_git_network_environment(),
+        timeout=GIT_NETWORK_TIMEOUT,
+    )
+    return _git_text(repo, "rev-parse", "--verify", upstream.tracking).strip()
+
+
+def _git_network_environment() -> dict[str, str]:
+    """Let Git ask for credentials only where someone can answer."""
+    if sys.stdin is not None and sys.stdin.isatty():
+        return dict(os.environ)
+    return {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+
+
+def push_results(
+    repo: Path, config: Config, experiment_ids: list[str], *, action: str
+) -> dict[str, Any] | None:
+    """Commit and push the recorded results of these experiments, and only those.
+
+    The commit goes directly on top of the upstream branch, so other unpushed
+    commits, staged changes, and edits in this checkout stay where they are,
+    and no file in it changes. Its branch then gets the same files, which keeps
+    a later `git pull` from stopping at them. Experiments whose push failed
+    before are included. Returns None when there is nothing new to push.
+    """
+    with _git_metadata_lock(repo, "expctl-push.lock", "result push"):
+        queue = _git_metadata_path(repo, "expctl-unpushed")
+        queued = queue.read_text(encoding="utf-8").split() if queue.is_file() else []
+        experiment_ids = list(dict.fromkeys([*queued, *experiment_ids]))
+        files, ignored = _recorded_changes(repo, config, experiment_ids)
+        waiting = [item for item in experiment_ids if item in files]
+        if not waiting:
+            queue.unlink(missing_ok=True)
+            return {"pushed": [], "ignored": ignored} if ignored else None
+        # Written first, so that an interrupted push is also tried again.
+        queue.write_text("\n".join(waiting) + "\n", encoding="utf-8")
+        upstream = _upstream(repo)
+        _check_git_identity(repo)
+        print(f"expctl: pushing results to {upstream.name}", file=sys.stderr)
+
+        rejected: tuple[str, str] | None = None
+        for _ in range(PUSH_ATTEMPTS):
+            base = _fetch_upstream(repo, upstream)
+            if rejected is not None and rejected[0] == base:
+                # Nobody else pushed in between, so trying again cannot help.
+                raise ExpctlError(f"git push failed: {rejected[1]}")
+            refused = {
+                item: found
+                for item in waiting
+                if (found := _foreign_receipt(repo, config, item, base))
+            }
+            pushed = [item for item in waiting if item not in refused]
+            result: dict[str, Any] = {
+                "upstream": upstream.name,
+                "pushed": pushed,
+                "refused": refused,
+                "ignored": ignored,
+            }
+            if not pushed:
+                break
+            names = [name for item in pushed for name in files[item]]
+            subject = (
+                f"{action} {pushed[0]}"
+                if len(pushed) == 1
+                else f"{action} {len(pushed)} experiments"
+            )
+            message = f"expctl: {subject}"
+            if len(pushed) > 1:
+                message += "\n\n" + "\n".join(pushed)
+            head = _git_text(repo, "rev-parse", "HEAD").strip()
+            if head == base:
+                commit = local = _commit_files(repo, [base], names, message)
+            else:
+                local = _commit_files(repo, [head], names, message)
+                if _is_ancestor(repo, head, base):
+                    # Merging the local commit keeps this branch an ancestor of
+                    # its upstream, so the next pull is a fast-forward.
+                    message = f"expctl: merge '{subject}' into {upstream.branch}"
+                    commit = _commit_files(repo, [base, local], names, message)
+                else:
+                    commit = _commit_files(repo, [base], names, message)
+            if commit != base:
+                push = _run(
+                    [
+                        "git",
+                        "push",
+                        "--quiet",
+                        "--no-follow-tags",
+                        "--recurse-submodules=no",
+                        upstream.remote,
+                        f"{commit}:{upstream.ref}",
+                    ],
+                    cwd=repo,
+                    check=False,
+                    env=_git_network_environment(),
+                    timeout=GIT_NETWORK_TIMEOUT,
+                )
+                if push.returncode != 0:
+                    rejected = (base, push.stderr.strip() or push.stdout.strip())
+                    continue
+            result["commit"] = commit
+            try:
+                _update_index(repo, names)
+                _git_text(repo, "update-ref", "-m", message, "HEAD", local, head)
+            except ExpctlError as exc:
+                result["checkout_error"] = str(exc)
+            break
+        else:
+            raise ExpctlError(
+                f"{upstream.name} kept moving during {PUSH_ATTEMPTS} attempts"
+            )
+        queue.unlink(missing_ok=True)
+        return result
+
+
+def _named_experiments(experiment_ids: list[str]) -> str:
+    if len(experiment_ids) == 1:
+        return experiment_ids[0]
+    return f"{len(experiment_ids)} experiments"
+
+
+def _report_push(repo: Path, config: Config, ids: list[str], *, action: str) -> None:
+    """Push recorded results and say on stderr how it went.
+
+    The command itself is finished and printed by now, so a push that fails
+    only warns: the job runs and its evidence is on disk either way.
+    """
+    sys.stdout.flush()
+    try:
+        result = push_results(repo, config, ids, action=action)
+    except (ExpctlError, OSError) as exc:
+        print(
+            f"warning: results were recorded here but not pushed: {exc}\n"
+            "The next submit, cancel, or collect tries again. Do not submit an "
+            "experiment again because of this.",
+            file=sys.stderr,
+        )
+        return
+    if result is None:
+        return
+    if result["pushed"]:
+        print(
+            f"expctl: pushed the results of {_named_experiments(result['pushed'])} "
+            f"to {result['upstream']} ({result['commit'][:7]})",
+            file=sys.stderr,
+        )
+    for experiment_id, found in result.get("refused", {}).items():
+        print(
+            f"warning: {experiment_id} was not pushed: {result['upstream']} already "
+            f"has {found}. It was submitted twice; decide which run to keep",
+            file=sys.stderr,
+        )
+    if result["ignored"]:
+        shown = ", ".join(result["ignored"][:3])
+        more = len(result["ignored"]) - 3
+        print(
+            f"warning: .gitignore kept these results from being pushed: {shown}"
+            + (f", and {more} more" if more > 0 else ""),
+            file=sys.stderr,
+        )
+    if result.get("checkout_error"):
+        print(
+            "warning: the push succeeded, but this checkout could not record it, so "
+            f"git pull may stop at these files: {result['checkout_error']}",
+            file=sys.stderr,
+        )
+
+
+@contextlib.contextmanager
+def _pushing_results(
+    repo: Path, config: Config, args: argparse.Namespace
+) -> Iterator[None]:
+    """Push what the enclosed command records, if the repository asks for that."""
+    if (
+        not config.push_results
+        or args.no_push
+        or getattr(args, "dry_run", False)
+        # Without it the command cannot have recorded anything.
+        or fcntl is None
+    ):
+        yield
+        return
+    if getattr(args, "all", False):
+        ids = (
+            requested_experiment_ids(repo, config)
+            if args.command == "submit"
+            else uncollected_experiment_ids(repo, config)
+        )
+    else:
+        ids = getattr(args, "experiment_ids", None) or [args.experiment_id]
+    try:
+        yield
+    except ExpctlError:
+        # A submission with an unknown outcome also leaves a receipt.
+        _report_push(repo, config, ids, action=args.command)
+        raise
+    _report_push(repo, config, ids, action=args.command)
+
+
 def report_path(repo: Path, config: Config, experiment_id: str) -> Path:
     return result_dir(repo, config, experiment_id) / "report.md"
 
@@ -6310,7 +6725,14 @@ def _receipt_state(repo: Path, config: Config, experiment_id: str) -> dict[str, 
     elif status == "collected" and report_path(repo, config, experiment_id).is_file():
         status = "reviewed"
     state: dict[str, Any] = {"status": status}
-    for key in ("backend", "emulated_backend", "job_id", "submitted_at", "hostname"):
+    for key in (
+        "backend",
+        "emulated_backend",
+        "job_id",
+        "submitted_at",
+        "submitted_by",
+        "hostname",
+    ):
         if isinstance(receipt.get(key), str) and receipt[key]:
             state[key] = receipt[key]
     return state
@@ -6620,7 +7042,17 @@ def list_requests(
 
 
 # Lifecycle stages of an open experiment, in the order the overview lists them.
-OVERVIEW_STAGES = ("submit", "running", "collect", "elsewhere", "report", "attention")
+OVERVIEW_STAGES = (
+    "share",
+    "pull",
+    "submit",
+    "running",
+    "collect",
+    "waiting",
+    "elsewhere",
+    "report",
+    "attention",
+)
 OVERVIEW_HEADERS = ("EXPERIMENT ID", "STATUS", "NEXT")
 
 
@@ -6666,8 +7098,124 @@ def _job_elsewhere(repo: Path, config: Config, experiment_id: str) -> str | None
     return None
 
 
+def _submission_place(repo: Path, config: Config, experiment_id: str) -> str | None:
+    """Where a request has to be submitted, when that is not this host."""
+    request, _ = load_request(repo, config, experiment_id, check_git=False)
+    if _execution_table(request)[0] == "slurm":
+        ready = fcntl is not None and shutil.which("sbatch") is not None
+        return None if ready else "the cluster"
+    # A local job is tracked by its process start time, which needs Linux.
+    ready = fcntl is not None and _process_start_token(os.getpid()) is not None
+    return None if ready else "a Linux host"
+
+
+@dataclasses.dataclass(frozen=True)
+class SharedState:
+    """What this checkout and its upstream branch do not have in common.
+
+    Everything is read from local refs, so it is as recent as the last fetch.
+    """
+
+    upstream: str | None = None
+    behind: int = 0
+    # Requests with uncommitted changes, and those only in unpushed commits.
+    uncommitted: frozenset[str] = frozenset()
+    unpushed: frozenset[str] = frozenset()
+    # Experiments whose receipt changed upstream since this checkout pulled.
+    newer: frozenset[str] = frozenset()
+
+
+def _shared_state(repo: Path, config: Config) -> SharedState:
+    root = PurePosixPath(config.root)
+    requests = str(root / "requests")
+
+    def request_ids(names: list[str]) -> frozenset[str]:
+        paths = map(PurePosixPath, names)
+        return frozenset(path.stem for path in paths if path.suffix == ".toml")
+
+    try:
+        uncommitted = request_ids(
+            [
+                *_git_names(repo, "diff", "--name-only", "-z", "HEAD", "--", requests),
+                *_git_names(repo, "ls-files", "-z", "--others", "--", requests),
+            ]
+        )
+    except ExpctlError:
+        # Not a repository, or one without a commit.
+        return SharedState()
+    try:
+        upstream = _upstream(repo)
+        behind = int(
+            _git_text(repo, "rev-list", "--count", f"HEAD..{upstream.tracking}")
+        )
+        unpushed = request_ids(
+            _git_names(
+                repo,
+                "diff",
+                "--name-only",
+                "-z",
+                f"{upstream.tracking}...HEAD",
+                "--",
+                requests,
+            )
+        )
+        newer = (
+            _git_names(
+                repo,
+                "diff",
+                "--name-only",
+                "-z",
+                f"HEAD...{upstream.tracking}",
+                "--",
+                str(root / "results"),
+            )
+            if behind
+            else []
+        )
+    except ExpctlError:
+        # Without an upstream there is nobody known to share with.
+        return SharedState(uncommitted=uncommitted)
+    return SharedState(
+        upstream=upstream.name,
+        behind=behind,
+        uncommitted=uncommitted,
+        unpushed=unpushed,
+        newer=frozenset(
+            path.parent.name
+            for path in map(PurePosixPath, newer)
+            if path.name == "receipt.json"
+        ),
+    )
+
+
+def _elapsed(since: dt.datetime) -> str:
+    minutes = max(0, int((dt.datetime.now(dt.UTC) - since).total_seconds() // 60))
+    if minutes < 60:
+        return f"{minutes} min"
+    hours = minutes // 60
+    return f"{hours} h" if hours < 48 else f"{hours // 24} days"
+
+
+def _submission_note(state: dict[str, Any]) -> str:
+    """Who submitted a job and how long ago, as far as its receipt says."""
+    job_id, who = state.get("job_id", "unknown"), state.get("submitted_by")
+    note = f"{who} submitted job {job_id}" if who else f"Submitted as job {job_id}"
+    try:
+        submitted_at = dt.datetime.fromisoformat(state.get("submitted_at", ""))
+    except ValueError:
+        return note
+    if submitted_at.tzinfo is None:
+        return note
+    return f"{note} {_elapsed(submitted_at)} ago"
+
+
 def _overview_step(
-    repo: Path, config: Config, row: dict[str, str], reference: str
+    repo: Path,
+    config: Config,
+    row: dict[str, str],
+    reference: str,
+    shared: SharedState,
+    creation_times: dict[str, int],
 ) -> tuple[str, str] | None:
     """Return the lifecycle stage of a `list` row and the action it needs next.
 
@@ -6678,7 +7226,20 @@ def _overview_step(
     if _is_finished(config, folded):
         return None
     if folded == "requested":
-        return "submit", shlex.join(["expctl", "submit", reference])
+        if experiment_id in shared.newer:
+            return "pull", f"git pull; {shared.upstream} already has its receipt"
+        place = _submission_place(repo, config, experiment_id)
+        if place is None:
+            return "submit", shlex.join(["expctl", "submit", reference])
+        if experiment_id in shared.uncommitted:
+            return "share", "Commit and push it; others cannot see this version yet"
+        if experiment_id in shared.unpushed:
+            return "share", "git push; others cannot see this version yet"
+        note = f"Waiting to be submitted on {place}"
+        if experiment_id in creation_times:
+            created = dt.datetime.fromtimestamp(creation_times[experiment_id], dt.UTC)
+            note += f", {_elapsed(created)} so far"
+        return "waiting", note
     if folded == "collected":
         return "report", shlex.join(["expctl", "report", reference])
     if folded == "invalid":
@@ -6689,11 +7250,12 @@ def _overview_step(
     if folded in {"preparing", "submitting", "submission_unknown"}:
         return "attention", shlex.join(["expctl", "status", reference])
     if place := _job_elsewhere(repo, config, experiment_id):
+        if experiment_id in shared.newer:
+            return "pull", f"git pull; {shared.upstream} has a newer receipt"
         # This host cannot tell whether the job has finished, so point to
         # where `status` can, and where `collect` will have to run.
-        return "elsewhere", f"On {place}: " + shlex.join(
-            ["expctl", "status", reference]
-        )
+        state = _stored_request_state(repo, config, experiment_id)
+        return "elsewhere", f"{_submission_note(state)}; check it on {place}"
     states = {_slurm_state_name(part) for part in status.split(",")}
     if None in states or folded in {"submitted", "cancel_requested"}:
         # No live state, typically because the scheduler did not answer.
@@ -6712,9 +7274,14 @@ def overview(repo: Path, config: Config) -> dict[str, Any]:
     """
     rows = list_requests(repo, config, sort_order="oldest")
     references = _short_references([row["id"] for row in rows])
+    shared, creation_times = _shared_state(repo, config), {}
+    if any(row["status"] == "requested" for row in rows):
+        creation_times = _request_creation_times(repo, config)
     experiments: list[dict[str, str]] = []
     for row in rows:
-        step = _overview_step(repo, config, row, references[row["id"]])
+        step = _overview_step(
+            repo, config, row, references[row["id"]], shared, creation_times
+        )
         if step is not None:
             experiments.append({**row, "stage": step[0], "next": step[1]})
     experiments.sort(key=lambda row: OVERVIEW_STAGES.index(row["stage"]))
@@ -6736,6 +7303,8 @@ def overview(repo: Path, config: Config) -> dict[str, Any]:
         # Collected experiments only count as finished without a report rule.
         "collected": 0 if config.report_required else statuses["collected"],
         "total": len(rows),
+        "upstream": shared.upstream,
+        "behind": shared.behind,
     }
 
 
@@ -6756,10 +7325,16 @@ def status_rows(
         repo, config, paths, commit_cache={}, script_cache={}, details=True
     )
     references = _short_references(_existing_request_ids(repo, config))
+    shared, creation_times = SharedState(), {}
+    if any(row["status"] == "requested" for row in rows):
+        shared = _shared_state(repo, config)
+        creation_times = _request_creation_times(repo, config)
     for row in rows:
         for key, _ in LIST_LONG_COLUMNS:
             row.setdefault(key, "")
-        step = _overview_step(repo, config, row, references[row["id"]])
+        step = _overview_step(
+            repo, config, row, references[row["id"]], shared, creation_times
+        )
         row["stage"], row["next"] = step or ("done", "")
     result: dict[str, Any] = {"experiments": rows}
     if warning:
@@ -6816,6 +7391,11 @@ def _render_overview(result: dict[str, Any]) -> str:
                 f"{counts} experiment{'s' if sum(finished.values()) != 1 else ''} "
                 f"not shown: expctl list --status {','.join(finished)}"
             )
+    if behind := result.get("behind"):
+        lines.append(
+            f"{result['upstream']} has {behind} commit{'s' if behind != 1 else ''} "
+            "that this checkout lacks: git pull"
+        )
     lines.append("Every command, by workflow stage: expctl --help")
     return "\n".join(lines)
 
@@ -6913,6 +7493,14 @@ def _command_listing(summaries: dict[str, str], width: int) -> str:
             )
             blocks.append("\n".join(lines))
     return "\n\n".join(blocks)
+
+
+def _add_no_push(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--no-push",
+        action="store_true",
+        help="do not push the results, whatever git.push_results says",
+    )
 
 
 def _add_experiment_ids(
@@ -7136,6 +7724,7 @@ def _parser() -> argparse.ArgumentParser:
     submit.add_argument(
         "--json", action="store_true", help="emit JSON even in an interactive terminal"
     )
+    _add_no_push(submit)
 
     status = subparsers.add_parser(
         "status", help="report queue and accounting state for a submitted request"
@@ -7166,6 +7755,7 @@ def _parser() -> argparse.ArgumentParser:
     cancel.add_argument(
         "--json", action="store_true", help="emit JSON even in an interactive terminal"
     )
+    _add_no_push(cancel)
 
     logs = subparsers.add_parser("logs", help="show or follow execution log files")
     logs.add_argument("experiment_id", metavar="ID")
@@ -7214,6 +7804,7 @@ def _parser() -> argparse.ArgumentParser:
     collect.add_argument(
         "--json", action="store_true", help="emit JSON even in an interactive terminal"
     )
+    _add_no_push(collect)
 
     close = subparsers.add_parser(
         "close", help="mark experiments that will not go any further, with a reason"
@@ -7555,60 +8146,61 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(json.dumps(request, indent=2, sort_keys=True))
         elif args.command == "submit":
-            if args.all or args.several:
-                batch = submit_requested(
+            with _pushing_results(repo, config, args):
+                if args.all or args.several:
+                    batch = submit_requested(
+                        repo,
+                        config,
+                        dry_run=args.dry_run,
+                        skip_node_check=args.skip_node_check,
+                        worktree_root=args.worktree_root,
+                        backend=args.backend,
+                        allow_login_node=args.allow_login_node,
+                        experiment_ids=None if args.all else args.experiment_ids,
+                    )
+                    _print_command_result(
+                        batch,
+                        _render_submit_batch_result(
+                            batch,
+                            dry_run=args.dry_run,
+                            worktree_root=args.worktree_root,
+                            skip_node_check=args.skip_node_check,
+                            backend=args.backend,
+                            allow_login_node=args.allow_login_node,
+                            selection=references,
+                        ),
+                        force_json=args.json,
+                    )
+                    if batch["failed"]:
+                        print(
+                            f"error: {len(batch['failed'])} of {len(batch['requested'])} "
+                            "requested experiments failed",
+                            file=sys.stderr,
+                        )
+                        return 2
+                    return 0
+                result = submit_request(
                     repo,
                     config,
+                    args.experiment_id,
                     dry_run=args.dry_run,
                     skip_node_check=args.skip_node_check,
                     worktree_root=args.worktree_root,
                     backend=args.backend,
                     allow_login_node=args.allow_login_node,
-                    experiment_ids=None if args.all else args.experiment_ids,
                 )
                 _print_command_result(
-                    batch,
-                    _render_submit_batch_result(
-                        batch,
+                    result,
+                    _render_submit_result(
+                        result,
                         dry_run=args.dry_run,
                         worktree_root=args.worktree_root,
                         skip_node_check=args.skip_node_check,
                         backend=args.backend,
                         allow_login_node=args.allow_login_node,
-                        selection=references,
                     ),
                     force_json=args.json,
                 )
-                if batch["failed"]:
-                    print(
-                        f"error: {len(batch['failed'])} of {len(batch['requested'])} "
-                        "requested experiments failed",
-                        file=sys.stderr,
-                    )
-                    return 2
-                return 0
-            result = submit_request(
-                repo,
-                config,
-                args.experiment_id,
-                dry_run=args.dry_run,
-                skip_node_check=args.skip_node_check,
-                worktree_root=args.worktree_root,
-                backend=args.backend,
-                allow_login_node=args.allow_login_node,
-            )
-            _print_command_result(
-                result,
-                _render_submit_result(
-                    result,
-                    dry_run=args.dry_run,
-                    worktree_root=args.worktree_root,
-                    skip_node_check=args.skip_node_check,
-                    backend=args.backend,
-                    allow_login_node=args.allow_login_node,
-                ),
-                force_json=args.json,
-            )
         elif args.command == "status":
             if args.several and args.watch is None:
                 result = status_rows(repo, config, args.experiment_ids)
@@ -7646,18 +8238,19 @@ def main(argv: list[str] | None = None) -> int:
                 force_json=args.json,
             )
         elif args.command == "cancel":
-            result = cancel_request(
-                repo,
-                config,
-                args.experiment_id,
-                reason=args.reason,
-                dry_run=args.dry_run,
-            )
-            _print_command_result(
-                result,
-                _render_cancel_result(result),
-                force_json=args.json,
-            )
+            with _pushing_results(repo, config, args):
+                result = cancel_request(
+                    repo,
+                    config,
+                    args.experiment_id,
+                    reason=args.reason,
+                    dry_run=args.dry_run,
+                )
+                _print_command_result(
+                    result,
+                    _render_cancel_result(result),
+                    force_json=args.json,
+                )
         elif args.command == "logs":
             if args.follow:
                 try:
@@ -7681,44 +8274,45 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 sys.stdout.write(_stdout_safe(_render_logs(result)))
         elif args.command == "collect":
-            if args.all or args.several:
-                batch = collect_submitted(
+            with _pushing_results(repo, config, args):
+                if args.all or args.several:
+                    batch = collect_submitted(
+                        repo,
+                        config,
+                        worktree_root=args.worktree_root,
+                        experiment_ids=None if args.all else args.experiment_ids,
+                    )
+                    _print_command_result(
+                        batch,
+                        _render_collect_batch_result(
+                            batch,
+                            worktree_root=args.worktree_root,
+                            selection=references,
+                        ),
+                        force_json=args.json,
+                    )
+                    if batch["failed"]:
+                        print(
+                            f"error: {len(batch['failed'])} of "
+                            f"{len(batch['uncollected'])} submitted experiments failed",
+                            file=sys.stderr,
+                        )
+                        return 2
+                    return 0
+                result = collect_request(
                     repo,
                     config,
+                    args.experiment_id,
                     worktree_root=args.worktree_root,
-                    experiment_ids=None if args.all else args.experiment_ids,
                 )
                 _print_command_result(
-                    batch,
-                    _render_collect_batch_result(
-                        batch,
-                        worktree_root=args.worktree_root,
-                        selection=references,
+                    result,
+                    _render_collect_result(
+                        result,
+                        experiment_id=args.experiment_id,
                     ),
                     force_json=args.json,
                 )
-                if batch["failed"]:
-                    print(
-                        f"error: {len(batch['failed'])} of "
-                        f"{len(batch['uncollected'])} submitted experiments failed",
-                        file=sys.stderr,
-                    )
-                    return 2
-                return 0
-            result = collect_request(
-                repo,
-                config,
-                args.experiment_id,
-                worktree_root=args.worktree_root,
-            )
-            _print_command_result(
-                result,
-                _render_collect_result(
-                    result,
-                    experiment_id=args.experiment_id,
-                ),
-                force_json=args.json,
-            )
         elif args.command == "clean":
             result = clean_request(
                 repo,

@@ -33,7 +33,8 @@ Run all commands inside the target Git working tree.
 
 A request is a TOML file that pins the code, the script to run, and the
 question the run answers. Git carries it from the author to the runner and
-the results back; expctl never commits or pushes for you.
+the results back. expctl leaves the commits and pushes to you, unless the
+repository lets it [push results](#pushing-results).
 
 Once per repository:
 
@@ -64,8 +65,9 @@ expctl logs lr-sweep --follow      # optional: stream the log
 expctl collect lr-sweep            # copy logs, extract metrics, record the verdict
 ```
 
-When several machines run requests from one repository, push each receipt as
-soon as `submit` returns:
+Push each receipt as soon as `submit` returns, so that the author sees the job
+and no other machine submits the request again (with
+[`push_results`](#pushing-results), `submit` does this itself):
 
 ```bash
 git add expctl/results && git commit -m "Submit lr-sweep" && git push
@@ -74,8 +76,8 @@ git add expctl/results && git commit -m "Submit lr-sweep" && git push
 A request counts as submitted only once its `results/<id>/receipt.json`
 exists, so a machine that has not pulled the receipt would submit the request
 a second time. A job is checked, cancelled, and collected on the machine that
-runs it; anywhere else, `expctl` says where to go, for example
-`On gpu-server: expctl status lr-sweep`.
+runs it; anywhere else, `expctl` says who submitted it and where to go, for
+example `george submitted job 53115 3 h ago; check it on the cluster`.
 
 Conclude:
 
@@ -99,6 +101,15 @@ EXPERIMENT ID      STATUS     NEXT
 
 3 reviewed experiments not shown: expctl list --status reviewed
 Every command, by workflow stage: expctl --help
+```
+
+On a machine that cannot run the requests, such as the author's laptop, the
+same command shows how far the handoff is:
+
+```text
+20261015-warmup    requested  Commit and push it; others cannot see this version yet
+20261014-lr-sweep  requested  Waiting to be submitted on the cluster, 14 h so far
+20261012-decoder   submitted  george submitted job 53115 3 h ago; check it on the cluster
 ```
 
 To repeat an experiment, `expctl rerun lr-sweep` copies it to a new ID for the
@@ -160,12 +171,12 @@ expctl validate --all [--json]
 
 # Preview or submit through the backend declared by the request.
 # --backend local runs a [slurm] request's pinned script on this host.
-expctl submit <id>... [--backend slurm|local] [--dry-run] [--worktree-root DIR] [--skip-node-check] [--allow-login-node] [--json]
+expctl submit <id>... [--backend slurm|local] [--dry-run] [--worktree-root DIR] [--skip-node-check] [--allow-login-node] [--no-push] [--json]
 
 # Submit every request still waiting for it, oldest ID first. Each request
 # is validated and submitted on its own; failures are reported and the rest
 # continue, and the exit status is non-zero if any failed.
-expctl submit --all [--backend slurm|local] [--dry-run] [--worktree-root DIR] [--skip-node-check] [--allow-login-node] [--json]
+expctl submit --all [--backend slurm|local] [--dry-run] [--worktree-root DIR] [--skip-node-check] [--allow-login-node] [--no-push] [--json]
 
 # Show detailed state once, or refresh until the job finishes. Several IDs or
 # a pattern give one row per request.
@@ -175,15 +186,15 @@ expctl status <id>... [--watch [SECONDS]] [--json]
 expctl logs <id> [--tail N] [--follow] [--worktree-root DIR]
 
 # Preview or request an audited cancellation.
-expctl cancel <id> [--reason TEXT] [--dry-run] [--json]
+expctl cancel <id> [--reason TEXT] [--dry-run] [--no-push] [--json]
 
 # Copy logs, extract metrics, and record the execution verdict.
-expctl collect <id>... [--worktree-root DIR] [--json]
+expctl collect <id>... [--worktree-root DIR] [--no-push] [--json]
 
 # Collect every submitted request that is not collected yet, oldest ID
 # first. Jobs still queued or running are reported and skipped; any other
 # failure is reported, the rest continue, and the exit status is non-zero.
-expctl collect --all [--worktree-root DIR] [--json]
+expctl collect --all [--worktree-root DIR] [--no-push] [--json]
 
 # Mark experiments that will not go any further, or reopen them.
 expctl close <id>... --reason TEXT [--json]
@@ -233,18 +244,27 @@ a terminal. Redirected output stays JSON unless the command emits raw logs;
 use `--json` to force JSON where supported.
 
 The bare `expctl` overview refreshes states exactly as `list` does and orders
-open experiments by stage: requests to submit, jobs queued or running,
-finished jobs to collect, jobs only another machine can check, collected
-results awaiting a report, and anything that needs attention (an invalid
-request, an unreadable receipt, or a submission without a confirmed job ID).
-A local job that runs on another host names that host
-(`On gpu-server: expctl status decoder`), and a SLURM job seen from a host
-without `squeue` or `sacct` names the cluster. Commands name each request by
-its short name when no other request shares it. Redirected output is a JSON
-object whose `experiments` rows carry `stage` and `next`; the stages are
-`submit`, `running`, `collect`, `elsewhere`, `report`, and `attention`. The
-rows of `status` for several requests carry the same fields, with the stage
-`done` for a finished experiment.
+open experiments by stage:
+
+| Stage | Meaning |
+| --- | --- |
+| `share` | the request is not committed or not pushed, and this machine cannot run it |
+| `pull` | the upstream branch already has a newer receipt: `git pull` |
+| `submit` | ready to be submitted here |
+| `running` | queued or running |
+| `collect` | finished, results not collected |
+| `waiting` | waiting to be submitted on another machine, and for how long |
+| `elsewhere` | submitted; only another machine can check it |
+| `report` | collected, no report yet |
+| `attention` | an invalid request, an unreadable receipt, or a submission without a confirmed job ID |
+
+A `[slurm]` request needs a machine with `sbatch`, a `[local]` one any Linux
+host. What others can see is judged by the last `git fetch`; `expctl` does not
+contact the remote for it, and says when the upstream branch has commits this
+checkout lacks. Commands name each request by its short name when no other
+request shares it. Redirected output is a JSON object whose `experiments` rows
+carry `stage` and `next`. The rows of `status` for several requests carry the
+same fields, with the stage `done` for a finished experiment.
 Outside an initialized repository, `expctl` prints the grouped help and the
 reason.
 
@@ -353,6 +373,37 @@ the repository records its conclusions elsewhere, turn that off in
 [report]
 required = false
 ```
+
+#### Pushing results
+
+When other people run your requests, their receipts and results only reach you
+once they push them. Let expctl do that:
+
+```toml
+[git]
+push_results = true
+```
+
+`submit`, `cancel`, and `collect` then commit and push what they recorded: the
+receipt, logs, metrics, and a local job's exit status, to the upstream of the
+checked-out branch. Reports, `closed.json`, and requests are still yours to
+push. `expctl collect --all` skips unfinished jobs, so the runner can run it on
+a schedule.
+
+- Only those files are pushed. Staged changes, edits, and other unpushed
+  commits stay as they are, and no file in the checkout changes, even when the
+  upstream branch has moved on. In that case the results arrive as a merge.
+- A push that fails only prints a warning, because the job runs either way. The
+  next `submit`, `cancel`, or `collect` tries it again.
+- A receipt that is already upstream for another submission of the same request
+  is never replaced; expctl reports who submitted it.
+- Nobody reads the logs before they are pushed, so do not turn this on if jobs
+  may print secrets. Files that `.gitignore` excludes are not pushed.
+- `--no-push` skips it once. `expctl doctor` shows where results would go.
+- The runner needs push access and a version of expctl that has this setting;
+  older ones ignore it and push nothing.
+
+#### Rows shown by `list`
 
 Set a repository-wide default row count in `expctl.toml`:
 
@@ -560,7 +611,9 @@ it with SLURM manually.
 - `cancel` records the operator, time, and optional reason after the backend
   accepts the request. `clean` never removes an uncollected worktree.
 - `expctl.toml` defines repository policy and should be committed.
-- `expctl` never runs `git add`, `git commit`, or `git push`.
+- `expctl` commits and pushes only when `git.push_results` is `true`, and then
+  only the files `submit`, `cancel`, and `collect` record. It never forces a
+  push.
 
 ## Further reading
 

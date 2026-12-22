@@ -1,5 +1,7 @@
+import datetime as dt
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -4331,7 +4333,12 @@ def test_overview_orders_open_experiments_by_stage_with_their_next_action(
     receipts = {
         "20261008-decoder": {"backend": "local", "hostname": "workstation"},
         "20261009-quiet": {"backend": "slurm"},
-        "20261010-elsewhere": {"backend": "local", "hostname": "gpu-server"},
+        "20261010-elsewhere": {
+            "backend": "local",
+            "hostname": "gpu-server",
+            "submitted_by": "george",
+            "submitted_at": "2026-10-10T08:00:00+00:00",
+        },
     }
     for experiment_id, receipt in receipts.items():
         receipt_dir = tmp_path / "expctl" / "results" / experiment_id
@@ -4349,6 +4356,8 @@ def test_overview_orders_open_experiments_by_stage_with_their_next_action(
     monkeypatch.setattr(core, "list_requests", fake_list_requests)
     monkeypatch.setattr(core.socket, "gethostname", lambda: "workstation")
     monkeypatch.setattr(core.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(core, "_submission_place", lambda *args: None)
+    monkeypatch.setattr(core, "_elapsed", lambda since: f"since {since:%H:%M}")
 
     result = core.overview(tmp_path, _overview_config())
 
@@ -4366,7 +4375,7 @@ def test_overview_orders_open_experiments_by_stage_with_their_next_action(
         (
             "20261010-elsewhere",
             "elsewhere",
-            "On gpu-server: expctl status elsewhere",
+            "george submitted job 42 since 08:00 ago; check it on gpu-server",
         ),
         ("20261004-metric", "report", "expctl report metric"),
         (
@@ -4412,8 +4421,16 @@ def test_overview_sends_slurm_jobs_to_the_cluster_from_a_host_without_slurm(
     assert [
         (row["id"], row["stage"], row["next"]) for row in result["experiments"]
     ] == [
-        ("20261001-sweep", "elsewhere", "On the cluster: expctl status sweep"),
-        ("20261002-probe", "elsewhere", "On the cluster: expctl status probe"),
+        (
+            "20261001-sweep",
+            "elsewhere",
+            "Submitted as job 42; check it on the cluster",
+        ),
+        (
+            "20261002-probe",
+            "elsewhere",
+            "Submitted as job 42; check it on the cluster",
+        ),
         # A submission without a job ID needs a person wherever it is.
         ("20261003-lost", "attention", "expctl status lost"),
     ]
@@ -4438,6 +4455,7 @@ def test_bare_expctl_prints_the_overview_on_a_tty_and_json_otherwise(
     monkeypatch.setattr(core, "find_repo_root", lambda: tmp_path)
     monkeypatch.setattr(core, "load_config", lambda repo: _overview_config())
     monkeypatch.setattr(core, "list_requests", lambda *args, **options: rows)
+    monkeypatch.setattr(core, "_submission_place", lambda *args: None)
 
     monkeypatch.setattr(core.sys.stdout, "isatty", lambda: True)
     assert core.main([]) == 0
@@ -5012,3 +5030,532 @@ def test_report_required_decides_whether_collected_is_finished(tmp_path: Path) -
     policy.write_text(text + '\n[report]\nrequired = "no"\n', encoding="utf-8")
     with pytest.raises(ExpctlError, match="report.required must be true or false"):
         load_config(repo)
+
+
+@pytest.fixture(scope="session")
+def handoff_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """A remote with one request, and an author's and a runner's clone of it.
+
+    Built once and copied by each test, because starting Git dozens of times
+    per test is slow on Windows. The remote URL is relative for that reason.
+    """
+    template = tmp_path_factory.mktemp("handoff")
+    remote = template / "remote.git"
+    remote.mkdir()
+    _git(remote, "init", "-q", "--bare", "-b", "main")
+    for name in ("author", "runner"):
+        clone = template / name
+        clone.mkdir()
+        _git(clone, "init", "-q", "-b", "main")
+        with (clone / ".git" / "config").open("a", encoding="utf-8") as handle:
+            handle.write(
+                f"[user]\n\tname = {name}\n\temail = {name}@example.invalid\n"
+                "[core]\n\tautocrlf = false\n"
+                '[remote "origin"]\n\turl = ../remote.git\n'
+                "\tfetch = +refs/heads/*:refs/remotes/origin/*\n"
+            )
+    author, runner = template / "author", template / "runner"
+    config_text = EXAMPLE_CONFIG + "\n[git]\npush_results = true\n"
+    (author / "expctl.toml").write_text(config_text, encoding="utf-8")
+    (author / "train.py").write_text("value = 1\n", encoding="utf-8")
+    (author / "expctl" / "requests").mkdir(parents=True)
+    _write_pinned_request(author, EXAMPLE_ID, ZERO_COMMIT)
+    _commit_all(author, "request")
+    _git(author, "push", "-q", "-u", "origin", "main")
+    _git(runner, "fetch", "-q", "origin")
+    _git(runner, "checkout", "-q", "-b", "main", "--track", "origin/main")
+    return template
+
+
+@pytest.fixture
+def handoff(tmp_path: Path, handoff_template: Path) -> tuple[Path, Path]:
+    for name in ("remote.git", "author", "runner"):
+        shutil.copytree(handoff_template / name, tmp_path / name)
+    return tmp_path / "author", tmp_path / "runner"
+
+
+def _record(repo: Path, experiment_id: str, **fields: Any) -> Path:
+    directory = repo / "expctl" / "results" / experiment_id
+    directory.mkdir(parents=True, exist_ok=True)
+    receipt = {
+        "status": "submitted",
+        "job_id": "42",
+        "submission_attempt_id": f"attempt-{experiment_id}",
+        **fields,
+    }
+    (directory / "receipt.json").write_text(json.dumps(receipt), encoding="utf-8")
+    return directory
+
+
+def _author_pushes(author: Path, name: str, content: str) -> None:
+    (author / name).write_text(content, encoding="utf-8")
+    _commit_all(author, f"change {name}")
+    _git(author, "push", "-q", "origin", "main")
+
+
+@pytest.fixture
+def push_lock(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(core, "fcntl", object())
+    monkeypatch.setattr(
+        core, "_git_metadata_lock", lambda *args: core.contextlib.nullcontext()
+    )
+
+
+def _push(repo: Path, *ids: str, action: str = "submit") -> dict[str, Any] | None:
+    return core.push_results(repo, load_config(repo), list(ids), action=action)
+
+
+def _show_files(repo: Path, commit: str) -> list[str]:
+    return _git(repo, "show", "--format=", "--name-only", "-m", commit).splitlines()
+
+
+def test_push_results_sends_only_recorded_files(
+    tmp_path: Path, handoff: tuple[Path, Path], push_lock: None
+) -> None:
+    _, runner = handoff
+    directory = _record(runner, EXAMPLE_ID)
+    (directory / "logs").mkdir()
+    (directory / "logs" / "a.out").write_text("loss 1\n", encoding="utf-8")
+    (directory / "report.md").write_text("draft", encoding="utf-8")
+    _record(runner, "20260102-other")
+    (runner / "train.py").write_text("value = 2\n", encoding="utf-8")
+    (runner / "staged.py").write_text("x = 1\n", encoding="utf-8")
+    _git(runner, "add", "staged.py")
+
+    result = _push(runner, EXAMPLE_ID)
+
+    assert result is not None
+    assert result["pushed"] == [EXAMPLE_ID] and result["upstream"] == "origin/main"
+    head = _git(runner, "rev-parse", "HEAD")
+    assert head == result["commit"]
+    assert head == _git(tmp_path / "remote.git", "rev-parse", "main")
+    prefix = f"expctl/results/{EXAMPLE_ID}"
+    assert _show_files(runner, head) == [
+        f"{prefix}/logs/a.out",
+        f"{prefix}/receipt.json",
+    ]
+    assert _git(runner, "log", "-1", "--format=%an|%B").strip() == (
+        f"runner|expctl: submit {EXAMPLE_ID}"
+    )
+    # Everything else is as the runner left it.
+    assert _git(runner, "status", "--porcelain", "-uall").splitlines() == [
+        "A  staged.py",
+        " M train.py",
+        f"?? {prefix}/report.md",
+        "?? expctl/results/20260102-other/receipt.json",
+    ]
+    # Nothing new, so nothing to push and no empty commit.
+    assert _push(runner, EXAMPLE_ID) is None
+
+
+def _pulled(runner: Path, mode: str) -> Path:
+    """A copy of the runner's checkout after `git pull` in this mode."""
+    copy = runner.parent / f"runner{mode}"
+    shutil.copytree(runner, copy)
+    _git(copy, "pull", "-q", "--no-edit", mode)
+    return copy
+
+
+def test_push_results_from_a_checkout_that_is_behind(
+    handoff: tuple[Path, Path], push_lock: None
+) -> None:
+    author, runner = handoff
+    _author_pushes(author, "train.py", "value = 2\n")
+    _record(runner, EXAMPLE_ID)
+
+    result = _push(runner, EXAMPLE_ID)
+
+    assert result is not None and "checkout_error" not in result
+    # The code in the runner's checkout must not change under a command.
+    assert (runner / "train.py").read_text(encoding="utf-8") == "value = 1\n"
+    assert _git(runner, "status", "--porcelain") == ""
+    assert _git(author, "pull", "-q", "--ff-only") == ""
+    assert (author / "expctl" / "results" / EXAMPLE_ID / "receipt.json").is_file()
+    assert (author / "train.py").read_text(encoding="utf-8") == "value = 2\n"
+
+    for mode in ("--ff-only", "--rebase", "--no-rebase"):
+        copy = _pulled(runner, mode)
+        assert (copy / "train.py").read_text(encoding="utf-8") == "value = 2\n"
+        assert _git(copy, "rev-parse", "HEAD") == result["commit"]
+
+
+def test_push_results_keeps_other_unpushed_commits_local(
+    handoff: tuple[Path, Path], push_lock: None
+) -> None:
+    author, runner = handoff
+    (runner / "private.txt").write_text("not yet\n", encoding="utf-8")
+    _commit_all(runner, "local work")
+    _author_pushes(author, "train.py", "value = 2\n")
+    directory = _record(runner, EXAMPLE_ID)
+
+    assert _push(runner, EXAMPLE_ID) is not None
+    _record(runner, EXAMPLE_ID, status="collected")
+    (directory / "metrics.json").write_text("{}", encoding="utf-8")
+    assert _push(runner, EXAMPLE_ID, action="collect") is not None
+
+    _git(author, "pull", "-q", "--ff-only")
+    assert not (author / "private.txt").exists()
+    shared = author / "expctl" / "results" / EXAMPLE_ID / "receipt.json"
+    assert json.loads(shared.read_text(encoding="utf-8"))["status"] == "collected"
+    assert _git(runner, "status", "--porcelain") == ""
+    for mode in ("--rebase", "--no-rebase"):
+        copy = _pulled(runner, mode)
+        assert (copy / "private.txt").is_file()
+        assert (copy / "train.py").read_text(encoding="utf-8") == "value = 2\n"
+
+
+def test_push_results_retries_when_someone_pushes_first(
+    handoff: tuple[Path, Path], push_lock: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    author, runner = handoff
+    _record(runner, EXAMPLE_ID)
+    fetch, fetches = core._fetch_upstream, []
+
+    def fetch_then_lose_the_race(repo: Path, upstream: core.Upstream) -> str:
+        base = fetch(repo, upstream)
+        if not fetches:
+            _author_pushes(author, "train.py", "value = 2\n")
+        fetches.append(base)
+        return base
+
+    monkeypatch.setattr(core, "_fetch_upstream", fetch_then_lose_the_race)
+
+    result = _push(runner, EXAMPLE_ID)
+
+    assert result is not None and len(fetches) == 2
+    _git(author, "pull", "-q", "--ff-only")
+    assert _git(author, "rev-parse", "HEAD") == result["commit"]
+    assert (author / "train.py").read_text(encoding="utf-8") == "value = 2\n"
+
+
+def test_push_results_never_replaces_the_receipt_of_another_submission(
+    handoff: tuple[Path, Path], push_lock: None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    author, runner = handoff
+    _record(
+        author,
+        EXAMPLE_ID,
+        submission_attempt_id="theirs",
+        submitted_by="george",
+        job_id="7",
+    )
+    _commit_all(author, "Submit by hand")
+    _git(author, "push", "-q", "origin", "main")
+    _record(runner, EXAMPLE_ID)
+    _record(runner, "20260102-other")
+
+    core._report_push(
+        runner,
+        load_config(runner),
+        [EXAMPLE_ID, "20260102-other"],
+        action="submit",
+    )
+
+    err = capsys.readouterr().err
+    assert "pushed the results of 20260102-other to origin/main" in err
+    assert (
+        f"warning: {EXAMPLE_ID} was not pushed: origin/main already has a receipt "
+        "for another submission by george (job 7)"
+    ) in err
+    _git(author, "pull", "-q", "--ff-only")
+    kept = author / "expctl" / "results" / EXAMPLE_ID / "receipt.json"
+    assert json.loads(kept.read_text(encoding="utf-8"))["job_id"] == "7"
+    assert (author / "expctl" / "results" / "20260102-other").is_dir()
+
+
+def test_a_failed_push_is_included_in_the_next_one(
+    tmp_path: Path,
+    handoff: tuple[Path, Path],
+    push_lock: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    author, runner = handoff
+    config = load_config(runner)
+    url = _git(runner, "remote", "get-url", "origin")
+    head = _git(runner, "rev-parse", "HEAD")
+    _record(runner, EXAMPLE_ID)
+    _git(runner, "remote", "set-url", "origin", "../gone.git")
+
+    core._report_push(runner, config, [EXAMPLE_ID], action="submit")
+
+    err = capsys.readouterr().err
+    assert "warning: results were recorded here but not pushed" in err
+    assert "Do not submit an experiment again" in err
+    assert _git(runner, "rev-parse", "HEAD") == head
+
+    _git(runner, "remote", "set-url", "origin", url)
+    _record(runner, "20260102-other")
+    core._report_push(runner, config, ["20260102-other"], action="collect")
+
+    assert "pushed the results of 2 experiments" in capsys.readouterr().err
+    message = _git(runner, "log", "-1", "--format=%B").splitlines()
+    assert message[0] == "expctl: collect 2 experiments"
+    assert message[2:] == [EXAMPLE_ID, "20260102-other"]
+    _git(author, "pull", "-q", "--ff-only")
+    assert (author / "expctl" / "results" / EXAMPLE_ID / "receipt.json").is_file()
+    assert _push(runner) is None
+
+
+def test_a_push_the_remote_refuses_is_not_repeated(
+    tmp_path: Path,
+    handoff: tuple[Path, Path],
+    push_lock: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, runner = handoff
+    hook = tmp_path / "remote.git" / "hooks" / "pre-receive"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text("#!/bin/sh\necho protected branch >&2\nexit 1\n", newline="\n")
+    hook.chmod(0o755)
+    _record(runner, EXAMPLE_ID)
+    fetch, fetches = core._fetch_upstream, []
+    monkeypatch.setattr(
+        core,
+        "_fetch_upstream",
+        lambda *args: fetches.append(1) or fetch(*args),
+    )
+
+    with pytest.raises(ExpctlError, match="protected branch"):
+        _push(runner, EXAMPLE_ID)
+
+    assert len(fetches) == 2
+
+
+def test_push_results_needs_an_upstream_and_respects_gitignore(
+    handoff: tuple[Path, Path], push_lock: None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    author, runner = handoff
+    _author_pushes(author, ".gitignore", "*.out\n")
+    _git(runner, "pull", "-q", "--ff-only")
+    directory = _record(runner, EXAMPLE_ID)
+    (directory / "logs").mkdir()
+    (directory / "logs" / "a.out").write_text("loss 1\n", encoding="utf-8")
+
+    _git(runner, "checkout", "-q", "-b", "side")
+    with pytest.raises(ExpctlError, match="git push -u origin side"):
+        _push(runner, EXAMPLE_ID)
+    _git(runner, "checkout", "-q", "--detach")
+    with pytest.raises(ExpctlError, match="no branch is checked out"):
+        _push(runner, EXAMPLE_ID)
+
+    _git(runner, "checkout", "-q", "main")
+    core._report_push(runner, load_config(runner), [EXAMPLE_ID], action="collect")
+
+    err = capsys.readouterr().err
+    assert ".gitignore kept these results from being pushed" in err
+    assert f"expctl/results/{EXAMPLE_ID}/logs/a.out" in err
+    assert _show_files(runner, "HEAD") == [f"expctl/results/{EXAMPLE_ID}/receipt.json"]
+
+
+def test_submit_cancel_and_collect_push_what_they_record(
+    handoff: tuple[Path, Path], push_lock: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, runner = handoff
+    monkeypatch.chdir(runner)
+    pushes: list[tuple[list[str], str]] = []
+    monkeypatch.setattr(
+        core,
+        "push_results",
+        lambda repo, config, ids, *, action: pushes.append((ids, action)),
+    )
+    monkeypatch.setattr(
+        core,
+        "submit_request",
+        lambda repo, config, experiment_id, **options: {
+            "experiment_id": experiment_id,
+            "command": [],
+        },
+    )
+
+    assert core.main(["submit", "example", "--dry-run"]) == 0
+    assert core.main(["submit", "example", "--no-push"]) == 0
+    assert pushes == []
+    assert core.main(["submit", "example"]) == 0
+    assert core.main(["submit", "--all"]) == 0
+    assert core.main(["submit", "ex*"]) == 0
+    assert pushes == [([EXAMPLE_ID], "submit")] * 3
+    pushes.clear()
+
+    def fail(*args: Any, **options: Any) -> None:
+        raise ExpctlError("outcome is unknown")
+
+    # A submission with an unknown outcome leaves a receipt worth sharing.
+    monkeypatch.setattr(core, "submit_request", fail)
+    assert core.main(["submit", "example"]) == 2
+    _record(runner, EXAMPLE_ID)
+    monkeypatch.setattr(core, "cancel_request", fail)
+    assert core.main(["cancel", "example"]) == 2
+    assert core.main(["collect", "--all"]) == 2
+    assert pushes == [
+        ([EXAMPLE_ID], "submit"),
+        ([EXAMPLE_ID], "cancel"),
+        ([EXAMPLE_ID], "collect"),
+    ]
+
+
+def test_a_failed_push_does_not_fail_the_submission(
+    tmp_path: Path,
+    handoff: tuple[Path, Path],
+    push_lock: None,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _, runner = handoff
+    _git(runner, "remote", "set-url", "origin", "../gone.git")
+    monkeypatch.chdir(runner)
+
+    def submit(repo: Path, config: Config, experiment_id: str, **options: Any) -> dict:
+        _record(repo, experiment_id)
+        return {"experiment_id": experiment_id, "job_id": "42"}
+
+    monkeypatch.setattr(core, "submit_request", submit)
+
+    assert core.main(["submit", "example"]) == 0
+
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["job_id"] == "42"
+    assert "not pushed" in captured.err
+
+
+def test_results_are_not_pushed_unless_the_repository_asks(
+    tmp_path: Path,
+    handoff: tuple[Path, Path],
+    push_lock: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, runner = handoff
+    (runner / "expctl.toml").write_text(EXAMPLE_CONFIG, encoding="utf-8")
+    assert not load_config(runner).push_results
+    monkeypatch.chdir(runner)
+    monkeypatch.setattr(
+        core,
+        "submit_request",
+        lambda repo, config, experiment_id, **options: (
+            _record(repo, experiment_id) and {"experiment_id": experiment_id}
+        ),
+    )
+
+    assert core.main(["submit", "example"]) == 0
+    assert _git(runner, "rev-parse", "HEAD") == _git(runner, "rev-parse", "@{u}")
+    assert "?? expctl/results/" in _git(runner, "status", "--porcelain")
+
+    config = runner / "expctl.toml"
+    config.write_text(EXAMPLE_CONFIG + '\n[git]\npush_results = "yes"\n')
+    with pytest.raises(ExpctlError, match="git.push_results must be true or false"):
+        load_config(runner)
+
+
+def test_doctor_checks_where_results_are_pushed(
+    handoff: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, runner = handoff
+
+    def entry() -> dict[str, Any]:
+        checks = core.doctor_repo(runner)["checks"]
+        return next(check for check in checks if check["name"] == "Result push")
+
+    assert entry()["ok"] and entry()["detail"] == "to origin/main"
+    _git(runner, "branch", "--unset-upstream")
+    assert not entry()["ok"] and "git push -u origin main" in entry()["detail"]
+    assert not entry()["required"]
+    _git(runner, "branch", "-q", "--set-upstream-to=origin/main")
+    _git(runner, "config", "user.useConfigOnly", "true")
+    _git(runner, "config", "--unset", "user.email")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    for name in ("GIT_COMMITTER_EMAIL", "EMAIL"):
+        monkeypatch.delenv(name, raising=False)
+    assert not entry()["ok"] and "git config user.email" in entry()["detail"]
+
+
+def test_run_gives_up_after_its_timeout(tmp_path: Path) -> None:
+    with pytest.raises(ExpctlError, match="no answer within 0.2 s"):
+        core._run(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            cwd=tmp_path,
+            timeout=0.2,
+        )
+
+
+def test_overview_tells_the_author_what_the_runner_can_see(
+    handoff: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    author, runner = handoff
+    commit = _git(author, "rev-parse", "HEAD")
+    monkeypatch.setattr(core, "_validate_request_git", lambda *args, **options: None)
+    monkeypatch.setattr(core, "_elapsed", lambda since: "14 h")
+    tools: set[str] = set()
+    which = core.shutil.which
+    monkeypatch.setattr(
+        core.shutil,
+        "which",
+        lambda name: name if name in tools else which(name) if name == "git" else None,
+    )
+    _write_pinned_request(author, "20260102-pushed", commit)
+    _commit_all(author, "second request")
+    _git(author, "push", "-q", "origin", "main")
+    _write_pinned_request(author, "20260103-committed", commit)
+    _commit_all(author, "third request")
+    _write_pinned_request(author, "20260104-draft", commit)
+
+    def steps() -> dict[str, tuple[str, str]]:
+        result = core.overview(author, load_config(author))
+        return {
+            row["id"][9:]: (row["stage"], row["next"]) for row in result["experiments"]
+        }
+
+    waiting = ("waiting", "Waiting to be submitted on the cluster, 14 h so far")
+    assert steps() == {
+        "draft": ("share", "Commit and push it; others cannot see this version yet"),
+        "committed": ("share", "git push; others cannot see this version yet"),
+        "example": waiting,
+        "pushed": waiting,
+    }
+
+    # The runner's receipt is upstream but not pulled: do not wait any longer.
+    _record(runner, EXAMPLE_ID, submitted_by="george")
+    _commit_all(runner, "Submit example")
+    _git(runner, "pull", "-q", "--rebase")
+    _git(runner, "push", "-q", "origin", "main")
+    _git(author, "fetch", "-q")
+    assert steps()["example"] == (
+        "pull",
+        "git pull; origin/main already has its receipt",
+    )
+    human = core._render_overview(core.overview(author, load_config(author)))
+    assert "origin/main has 1 commit that this checkout lacks: git pull" in human
+
+    _git(author, "stash", "-q", "-u")
+    _git(author, "pull", "-q", "--rebase")
+    assert steps()["example"] == (
+        "elsewhere",
+        "george submitted job 42; check it on the cluster",
+    )
+
+    # Where the scheduler is, the same request is there to be submitted.
+    tools.update({"sbatch", "squeue"})
+    monkeypatch.setattr(core, "fcntl", object())
+    assert steps()["pushed"] == ("submit", "expctl submit pushed")
+
+
+def test_local_requests_wait_for_a_linux_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _example_repo(tmp_path, LOCAL_REQUEST)
+    config = load_config(repo)
+    monkeypatch.setattr(core, "fcntl", None)
+    assert core._submission_place(repo, config, EXAMPLE_ID) == "a Linux host"
+    monkeypatch.setattr(core, "fcntl", object())
+    monkeypatch.setattr(core, "_process_start_token", lambda pid: "123")
+    assert core._submission_place(repo, config, EXAMPLE_ID) is None
+
+
+def test_elapsed_time_is_rounded_for_reading() -> None:
+    now = dt.datetime.now(dt.UTC)
+    for spent, shown in (
+        ({"seconds": -5}, "0 min"),
+        ({"minutes": 59}, "59 min"),
+        ({"hours": 14}, "14 h"),
+        ({"hours": 47}, "47 h"),
+        ({"days": 3}, "3 days"),
+    ):
+        assert core._elapsed(now - dt.timedelta(**spent)) == shown
