@@ -41,7 +41,7 @@ import tomllib
 import unicodedata
 import uuid
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -75,12 +75,21 @@ SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9.][A-Za-z0-9._-]*$")
 RERUN_SUFFIX_RE = re.compile(r"-r\d+$")
 # The top-level `id = "..."` line of a request file, as `rerun` rewrites it.
 ID_LINE_RE = re.compile(r"""^(\s*)id\s*=\s*(['"])[^'"]*\2\s*(#.*)?$""")
-# The `commit = "..."` and `branch = "..."` lines of [code], as `pin` rewrites
-# them; an indent and a trailing comment are kept.
-PIN_LINE_RE = re.compile(
-    r"""^(\s*(commit|branch)\s*=\s*)(?:"[^"\\]*"|'[^']*')(\s*(?:#.*)?)$"""
+# Just enough of TOML to find where a valid document assigns a key.
+_TOML_NAME = r"""(?:[A-Za-z0-9_-]+|"(?:\\.|[^"\\\n])*"|'[^'\n]*')"""
+_TOML_PATH = rf"({_TOML_NAME}(?:[ \t]*\.[ \t]*{_TOML_NAME})*)"
+TOML_HEADER_RE = re.compile(rf"[ \t]*\[\[?[ \t]*{_TOML_PATH}[ \t]*\][^\n]*\n?")
+TOML_ASSIGNMENT_RE = re.compile(rf"[ \t]*{_TOML_PATH}[ \t]*=[ \t]*")
+TOML_TOKEN_RE = re.compile(
+    r"""
+    \"""(?:\\.|[^\\])*?"{3,5} | \'''.*?'{3,5}   # multi-line strings
+    | "(?:\\.|[^"\\\n])*" | '[^'\n]*'           # strings
+    | \#[^\n]* | \r?\n | [ \t]+                 # comments and space
+    | [\[\]{}]                                  # nesting
+    | [^\s\[\]{}"'\#]+                          # numbers, booleans, commas
+    """,
+    re.DOTALL | re.VERBOSE,
 )
-SECTION_LINE_RE = re.compile(r"^\s*\[([^]]+)]\s*(?:#.*)?$")
 # Matches "name: value", "name = value", and column-aligned "name   value"
 # lines, so both dedicated machine-readable blocks and plain metric dumps work.
 METRIC_LINE_RE = re.compile(
@@ -324,6 +333,24 @@ PLACEHOLDER_FIELDS: tuple[tuple[str, ...], ...] = (
     ("outputs", "metrics"),
     ("notes", "requirements"),
 )
+
+# The fields that `new --set` and `set` change, besides [notes] and the
+# environment. The rest of a request identifies it and the code it runs.
+FIELD_TYPES: dict[tuple[str, ...], str] = {
+    ("title",): "text",
+    ("question",): "text",
+    ("decision_rule",): "text",
+    ("slurm", "script"): "text",
+    ("slurm", "max_concurrent_nodes"): "number",
+    ("local", "script"): "text",
+    ("local", "args"): "list",
+    ("local", "gpus"): "number",
+    ("outputs", "log_glob"): "text",
+    ("outputs", "metrics"): "list",
+    ("notes", "requirements"): "list",
+}
+# Fields may be named without their table, which for these is the backend's.
+BACKEND_FIELDS = frozenset({"script", "args", "env", "gpus", "max_concurrent_nodes"})
 
 
 class ExpctlError(RuntimeError):
@@ -1633,67 +1660,227 @@ def _dated_experiment_id(value: str) -> str:
     return f"{dt.date.today():%Y%m%d}-{value}"
 
 
-def _render_new_request(
-    template: str,
-    *,
-    experiment_id: str,
-    branch: str,
-    commit: str,
-    worktree: str,
-    title: str | None = None,
-) -> str:
-    replacements = {
-        ("", "id"): experiment_id,
-        ("code", "branch"): branch,
-        ("code", "commit"): commit,
-        ("code", "worktree"): worktree,
-    }
-    if title is not None:
-        replacements[("", "title")] = title
-    found: set[tuple[str, str]] = set()
-    output: list[str] = []
-    section = ""
-    for line in template.splitlines(keepends=True):
-        body = line.rstrip("\r\n")
-        newline = line[len(body) :]
-        section_match = SECTION_LINE_RE.match(body)
-        if section_match:
-            section = section_match.group(1).strip()
-            output.append(line)
-            continue
-        assignment = re.match(r"^(\s*)([A-Za-z0-9_.-]+)\s*=", body)
-        key = (section, assignment.group(2)) if assignment else None
-        if assignment and key in replacements:
-            value = json.dumps(replacements[key], ensure_ascii=False)
-            output.append(f"{assignment.group(1)}{key[1]} = {value}{newline}")
-            found.add(key)
-        else:
-            output.append(line)
+def _uncommitted_code(repo: Path, config: Config) -> list[str]:
+    """Uncommitted changes, leaving out requests and results.
 
-    missing = [
-        f"{section_name + '.' if section_name else ''}{key}"
-        for section_name, key in replacements
-        if (section_name, key) not in found
-    ]
-    if missing:
-        raise ExpctlError(
-            "request template is missing fields required by `expctl new`: "
-            + ", ".join(missing)
+    `submit` reads those from this checkout and not from the pinned commit, so
+    a draft or a report does not keep the next request from being pinned.
+    """
+    root = PurePosixPath(config.root)
+    records = (f"{root / 'requests'}/", f"{root / 'results'}/")
+    return [
+        line
+        for line in _uncommitted_changes(repo)
+        if not all(
+            name.strip('"').startswith(records) for name in line[3:].split(" -> ")
         )
-    return "".join(output)
+    ]
 
 
-def _without_rerun_provenance(source: str) -> str:
-    """Drop the top-level `rerun_of`/`rerun_reason` lines of a request file."""
-    output: list[str] = []
-    in_table = False
-    for line in source.splitlines(keepends=True):
-        if line.lstrip().startswith("["):
-            in_table = True
-        if not in_table and re.match(r"^\s*rerun_(of|reason)\s*=", line):
+def _template_path(repo: Path, config: Config) -> Path:
+    path = repo / config.root / "templates" / "request.toml"
+    if not path.is_file():
+        raise ExpctlError(f"no request template at {path}; run `expctl init`")
+    return path
+
+
+def _read_toml(path: Path) -> tuple[str, dict[str, Any]]:
+    """The text of a request or template with its line endings, and its values."""
+    try:
+        with path.open(encoding="utf-8", newline="") as handle:
+            source = handle.read()
+        return source, tomllib.loads(source)
+    except tomllib.TOMLDecodeError as exc:
+        raise ExpctlError(f"invalid TOML in {path}: {exc}") from exc
+    except (OSError, UnicodeError) as exc:
+        raise ExpctlError(f"could not read {path}: {exc}") from exc
+
+
+def _toml_path(key: str) -> tuple[str, ...]:
+    """The names in a possibly dotted and quoted TOML key."""
+    path: list[str] = []
+    value: Any = tomllib.loads(f"{key} = 0")
+    while isinstance(value, dict):
+        ((name, value),) = value.items()
+        path.append(name)
+    return tuple(path)
+
+
+def _scan_toml(
+    source: str,
+) -> tuple[
+    dict[tuple[str, ...], tuple[int, int, int, int]], dict[tuple[str, ...], int]
+]:
+    """Find what a valid TOML document assigns, and where its tables end.
+
+    A key maps to where its line starts, where its value starts and ends, and
+    where the next line starts. A table maps to where another key fits.
+    """
+    assignments: dict[tuple[str, ...], tuple[int, int, int, int]] = {}
+    tables: dict[tuple[str, ...], int] = {(): 0}
+    table: tuple[str, ...] = ()
+    position = 0
+    while position < len(source):
+        if header := TOML_HEADER_RE.match(source, position):
+            table = _toml_path(header.group(1))
+            tables[table] = position = header.end()
+        elif key := TOML_ASSIGNMENT_RE.match(source, position):
+            start, position = position, key.end()
+            value_end = position
+            depth = 0
+            while token := TOML_TOKEN_RE.match(source, position):
+                text = token.group()
+                if not depth and (text.startswith("#") or text.endswith("\n")):
+                    break
+                position = token.end()
+                depth += (text in "[{") - (text in "]}")
+                if not text.isspace() and not text.startswith("#"):
+                    value_end = position
+            position = source.find("\n", position) + 1 or len(source)
+            path = (*table, *_toml_path(key.group(1)))
+            assignments[path] = (start, key.end(), value_end, position)
+            tables[table] = position
+        else:
+            position = source.find("\n", position) + 1 or len(source)
+    return assignments, tables
+
+
+def _toml_value(value: Any, newline: str) -> str:
+    """Write a value the way a person would in a request file."""
+    if isinstance(value, bool):
+        return str(value).lower()
+    if isinstance(value, str):
+        if "\n" not in value:
+            return json.dumps(value, ensure_ascii=False)
+        lines = [json.dumps(line, ensure_ascii=False) for line in value.split("\n")]
+        text = newline.join(line[1:-1].replace('\\"', '"') for line in lines)
+        text = text.replace('"""', '""\\"')
+        return f'"""{newline}{text}"""'
+    if isinstance(value, list):
+        items = [_toml_value(item, newline) for item in value]
+        line = f"[{', '.join(items)}]"
+        if len(line) <= 88 or len(items) < 2:
+            return line
+        return newline.join(["[", *(f"  {item}," for item in items), "]"])
+    return str(value)
+
+
+def _with_fields(source: str, changes: dict[tuple[str, ...], Any], *, name: str) -> str:
+    """Set fields of the TOML document `source`, or remove those set to None.
+
+    Everything else keeps its bytes: comments, order, and line endings.
+    """
+    expected = tomllib.loads(source)
+    newline = "\r\n" if "\r\n" in source else "\n"
+    for path, value in changes.items():
+        *table, key = path
+        values = expected
+        for part in table:
+            values = values.setdefault(part, {})
+        assignments, tables = _scan_toml(source)
+        if value is None:
+            values.pop(key, None)
+            if path in assignments:
+                start, _, _, end = assignments[path]
+                source = source[:start] + source[end:]
             continue
-        output.append(line)
-    return "".join(output)
+        values[key] = value
+        text = _toml_value(value, newline)
+        if path in assignments:
+            _, start, end, _ = assignments[path]
+            source = source[:start] + text + source[end:]
+            continue
+        line = f"{key} = {text}{newline}"
+        position = tables.get(tuple(table))
+        if position is None:
+            line = f"{newline}[{'.'.join(table)}]{newline}{line}"
+            # A subtable goes below its table, a new table to the end.
+            parent = tuple(table[:-1])
+            position = tables.get(parent, len(source)) if parent else len(source)
+        if position and source[position - 1] != "\n":
+            line = newline + line
+        source = source[:position] + line + source[position:]
+    # Make sure that this changed what it should and nothing else.
+    try:
+        unchanged = tomllib.loads(source) == expected
+    except tomllib.TOMLDecodeError:
+        unchanged = False
+    if not unchanged:
+        fields = ", ".join(".".join(path) for path in changes)
+        raise ExpctlError(f"could not change {fields} in {name}; edit it by hand")
+    return source
+
+
+def _field_path(request: dict[str, Any], name: str) -> tuple[str, ...]:
+    """The place of a field that somebody calls `title`, `env.SEED`, or `metrics`."""
+    backend, _ = _execution_table(request)
+    path = tuple(name.split("."))
+    if path[0] in BACKEND_FIELDS:
+        path = (backend, *path)
+    elif path[0] in {"log_glob", "metrics"}:
+        path = ("outputs", *path)
+    if path[0] == "code" or path == ("id",):
+        raise ExpctlError(
+            f"{name} cannot be set; `expctl pin` moves a request to the current "
+            "HEAD, and `expctl new <name> --from` copies it under another ID"
+        )
+    known = path in FIELD_TYPES and path[0] not in {"slurm", "local"} - {backend}
+    is_env = len(path) == 3 and path[:2] == (backend, "env")
+    if not (known or is_env or (len(path) == 2 and path[0] == "notes")):
+        raise ExpctlError(
+            f"unknown field: {name}; a {backend} request has title, question, "
+            "decision_rule, script, env.NAME, "
+            + ("max_concurrent_nodes, " if backend == "slurm" else "args, gpus, ")
+            + "log_glob, metrics, and notes.NAME"
+        )
+    return path
+
+
+def _field_changes(
+    request: dict[str, Any], fields: list[tuple[str, str | None]]
+) -> dict[tuple[str, ...], Any]:
+    """Turn `NAME=VALUE` texts into values of the type each field has.
+
+    A list is a TOML array or words separated as in a shell. None as the text
+    removes the field.
+    """
+    changes: dict[tuple[str, ...], Any] = {}
+    for name, text in fields:
+        path = _field_path(request, name)
+        current = _lookup(request, path)
+        if text is None:
+            if current is None and path not in changes:
+                raise ExpctlError(f"the request has no {name}")
+            changes[path] = None
+            continue
+        kind = FIELD_TYPES.get(path) or (
+            "text"
+            if current is None or isinstance(current, str)
+            else "list"
+            if isinstance(current, list)
+            else "number"
+        )
+        try:
+            if kind == "text":
+                changes[path] = text
+            elif kind == "list" and not text.lstrip().startswith("["):
+                changes[path] = shlex.split(text)
+            else:
+                changes[path] = tomllib.loads(f"value = {text}")["value"]
+        except ValueError as exc:
+            raise ExpctlError(f"{name} needs a {kind}, not {text!r}: {exc}") from exc
+    return changes
+
+
+def _changed_fields(
+    before: dict[str, Any], after: dict[str, Any], paths: Iterable[tuple[str, ...]]
+) -> list[dict[str, Any]]:
+    """The fields among `paths` that differ, with their old and new values."""
+    return [
+        {"field": ".".join(path), "before": old, "after": new}
+        for path in paths
+        if (old := _lookup(before, path)) != (new := _lookup(after, path))
+    ]
 
 
 def _refuse_uncommitted(uncommitted: list[str]) -> None:
@@ -1725,52 +1912,48 @@ def new_request(
     allow_dirty: bool = False,
     title: str | None = None,
     source_id: str | None = None,
+    fields: list[tuple[str, str | None]] | None = None,
 ) -> dict[str, Any]:
     """Create a request pinned to HEAD from the template or another request.
 
     With `source_id`, every setting is copied from that request; only the ID,
-    branch, commit, worktree name (and `title`, when given) are replaced, and
-    any rerun provenance is dropped because the copy pins different code.
+    branch, commit, and worktree name are replaced, and any rerun provenance is
+    dropped because the copy pins different code. `title` and `fields` (see
+    `_field_changes`) are applied on top.
     """
     experiment_id = _dated_experiment_id(experiment_id)
     destination = request_path(repo, config, experiment_id)
     if destination.exists():
         raise ExpctlError(f"request already exists: {destination}")
-    uncommitted = _uncommitted_changes(repo)
+    uncommitted = _uncommitted_code(repo, config)
     if uncommitted and not allow_dirty:
         _refuse_uncommitted(uncommitted)
     if source_id is not None:
         _, source_path = load_request(
             repo, config, source_id, check_git=False, check_placeholders=False
         )
-        try:
-            with source_path.open(encoding="utf-8", newline="") as handle:
-                template = _without_rerun_provenance(handle.read())
-        except (OSError, UnicodeError) as exc:
-            raise ExpctlError(f"could not read request {source_path}: {exc}") from exc
     else:
-        template_path = repo / config.root / "templates" / "request.toml"
-        try:
-            template = template_path.read_text(encoding="utf-8")
-        except (OSError, UnicodeError) as exc:
-            raise ExpctlError(
-                f"could not read request template at {template_path}; run `expctl init`: {exc}"
-            ) from exc
+        source_path = _template_path(repo, config)
+    template, before = _read_toml(source_path)
 
     commit, current_branch = _head_commit(repo)
     branch = current_branch or "detached-head"
     worktree = _new_worktree_name(repo, experiment_id)
-    content = _render_new_request(
-        template,
-        experiment_id=experiment_id,
-        branch=branch,
-        commit=commit,
-        worktree=worktree,
-        title=title,
-    )
+    changes: dict[tuple[str, ...], Any] = {
+        ("id",): experiment_id,
+        ("code", "branch"): branch,
+        ("code", "commit"): commit,
+        ("code", "worktree"): worktree,
+        ("rerun_of",): None,
+        ("rerun_reason",): None,
+    }
+    requested = _field_changes(before, fields or [])
+    if title is not None:
+        requested = {("title",): title} | requested
+    content = _with_fields(template, changes | requested, name=source_path.name)
     _exclusive_write_text(destination, content)
     try:
-        load_request(
+        after, _ = load_request(
             repo, config, experiment_id, check_git=False, check_placeholders=False
         )
     except ExpctlError:
@@ -1783,61 +1966,36 @@ def new_request(
         "commit": commit,
         "worktree": worktree,
         "uncommitted_changes": uncommitted,
+        "changed": _changed_fields(before, after, requested),
     }
     if source_id is not None:
         result["copied_from"] = source_id
     return result
 
 
-def _render_pinned_request(source: str, values: dict[str, str]) -> str:
-    """Replace the [code] commit and branch, keeping every other byte."""
-    output: list[str] = []
-    section = ""
-    for line in source.splitlines(keepends=True):
-        body = line.rstrip("\r\n")
-        newline = line[len(body) :]
-        if section_match := SECTION_LINE_RE.match(body):
-            section = section_match.group(1).strip()
-        elif section == "code" and (pinned := PIN_LINE_RE.match(body)):
-            key = pinned.group(2)
-            if key in values:
-                value = json.dumps(values[key], ensure_ascii=False)
-                body = f"{pinned.group(1)}{value}{pinned.group(3)}"
-        output.append(body + newline)
-    return "".join(output)
+def _edit_request(
+    repo: Path,
+    config: Config,
+    experiment_id: str,
+    choose: Callable[[dict[str, Any]], dict[tuple[str, ...], Any]],
+) -> tuple[Path, dict[str, Any], dict[str, Any]]:
+    """Change the fields that `choose` picks in a request that was never submitted.
 
-
-def _pin_request(
-    repo: Path, config: Config, experiment_id: str, values: dict[str, str]
-) -> dict[str, Any]:
+    Returns the file and the request before and after.
+    """
     path = request_path(repo, config, experiment_id)
     if not path.is_file():
         raise ExpctlError(f"request not found: {path}")
     if _has_receipt(repo, config, experiment_id):
         raise ExpctlError(
             f"{experiment_id} was already submitted, so its request must not "
-            "change; to run the same settings on the current HEAD: "
+            "change; to run its settings, or some of them, on the current HEAD: "
             f"expctl new <name> --from {experiment_id}"
         )
     _refuse_finished_request(repo, config, experiment_id)
-    try:
-        with path.open(encoding="utf-8", newline="") as handle:  # keep CRLF as is
-            source = handle.read()
-        before = tomllib.loads(source)
-    except (OSError, UnicodeError) as exc:
-        raise ExpctlError(f"could not read request {path}: {exc}") from exc
-    except tomllib.TOMLDecodeError as exc:
-        raise ExpctlError(f"invalid TOML in {path}: {exc}") from exc
-    code = _table(before, "code")
-    content = _render_pinned_request(source, values)
+    source, before = _read_toml(path)
+    content = _with_fields(source, choose(before), name=path.name)
     after = tomllib.loads(content)
-    # The edit works on lines, so make sure it changed what it should and
-    # nothing else, such as text inside a multi-line string.
-    if after != {**before, "code": {**code, **values}}:
-        raise ExpctlError(
-            f"could not find plain `commit` and `branch` lines under [code] in "
-            f"{path}; edit it by hand"
-        )
     validate_request(
         after,
         path=path,
@@ -1848,11 +2006,42 @@ def _pin_request(
     )
     if content != source:
         _atomic_write_text(path, content)
+    return path, before, after
+
+
+def set_fields(
+    repo: Path,
+    config: Config,
+    experiment_id: str,
+    fields: list[tuple[str, str | None]],
+) -> dict[str, Any]:
+    """Change settings of a request that was never submitted."""
+    changes: dict[tuple[str, ...], Any] = {}
+
+    def choose(request: dict[str, Any]) -> dict[tuple[str, ...], Any]:
+        changes.update(_field_changes(request, fields))
+        return changes
+
+    path, before, after = _edit_request(repo, config, experiment_id, choose)
     return {
         "experiment_id": experiment_id,
         "path": str(path.relative_to(repo)).replace("\\", "/"),
-        "previous_commit": code.get("commit"),
-        "changed": content != source,
+        "changed": _changed_fields(before, after, changes),
+    }
+
+
+def _pin_request(
+    repo: Path, config: Config, experiment_id: str, values: dict[str, str]
+) -> dict[str, Any]:
+    changes = {("code", key): value for key, value in values.items()}
+    path, before, after = _edit_request(
+        repo, config, experiment_id, lambda _: dict(changes)
+    )
+    return {
+        "experiment_id": experiment_id,
+        "path": str(path.relative_to(repo)).replace("\\", "/"),
+        "previous_commit": _lookup(before, ("code", "commit")),
+        "changed": before != after,
     }
 
 
@@ -1866,19 +2055,10 @@ def pin_requests(
     """Move requests that were never submitted to the current HEAD.
 
     Only `code.commit` and `code.branch` change; a detached HEAD leaves the
-    branch as it is. Edited request files do not count as uncommitted changes:
-    `submit` reads them from this checkout, not from the pinned commit. Each
-    request is handled on its own, and failures are reported in the result.
+    branch as it is. Each request is handled on its own, and failures are
+    reported in the result.
     """
-    requests_prefix = f"{PurePosixPath(config.root) / 'requests'}/"
-    uncommitted = [
-        line
-        for line in _uncommitted_changes(repo)
-        if not all(
-            name.strip('"').startswith(requests_prefix)
-            for name in line[3:].split(" -> ")
-        )
-    ]
+    uncommitted = _uncommitted_code(repo, config)
     if experiment_ids and uncommitted and not allow_dirty:
         _refuse_uncommitted(uncommitted)
     commit, branch = _head_commit(repo)
@@ -5227,6 +5407,7 @@ def _render_report(
     metrics: dict[str, dict[str, Any]],
     *,
     request_file: str,
+    conclusion: str | None = None,
 ) -> str:
     code = request["code"]
     collection = receipt.get("collection")
@@ -5308,6 +5489,9 @@ def _render_report(
     if missing:
         rendered = ", ".join(f"`{name}`" for name in missing)
         lines.extend(["", f"Missing from every log: {rendered}"])
+    if conclusion:
+        lines.extend(["", "## Conclusion", "", conclusion, ""])
+        return "\n".join(lines)
     lines.extend(
         [
             "",
@@ -5327,8 +5511,17 @@ def _render_report(
     return "\n".join(lines)
 
 
-def report_request(repo: Path, config: Config, experiment_id: str) -> dict[str, Any]:
-    """Scaffold results/<id>/report.md from the request, receipt, and metrics."""
+def report_request(
+    repo: Path, config: Config, experiment_id: str, *, conclusion: str | None = None
+) -> dict[str, Any]:
+    """Write results/<id>/report.md from the request, receipt, and metrics.
+
+    Without a conclusion, the report has sections that are left to fill in.
+    """
+    if conclusion is not None:
+        conclusion = conclusion.replace("\r\n", "\n").strip()
+        if not conclusion:
+            raise ExpctlError("the conclusion is empty")
     request, path = load_request(repo, config, experiment_id, check_git=False)
     destination = result_dir(repo, config, experiment_id)
     receipt_path = destination / "receipt.json"
@@ -5359,6 +5552,7 @@ def report_request(repo: Path, config: Config, experiment_id: str) -> dict[str, 
         receipt,
         metrics,
         request_file=str(path.relative_to(repo)).replace("\\", "/"),
+        conclusion=conclusion,
     )
     _exclusive_write_text(target, content)
     collection = receipt.get("collection")
@@ -5373,6 +5567,7 @@ def report_request(repo: Path, config: Config, experiment_id: str) -> dict[str, 
         "metrics": found,
         "missing_metrics": list(collection.get("missing_metrics", []) or []),
         "scheduler": scheduler.get("state") if isinstance(scheduler, dict) else None,
+        "conclusion": conclusion,
     }
 
 
@@ -5679,6 +5874,7 @@ def _render_new_result(result: dict[str, Any]) -> str:
             ("Experiment", experiment_id),
             ("Path", path),
             ("Copied from", result.get("copied_from")),
+            ("Changed", ", ".join(item["field"] for item in result["changed"])),
             ("Commit", result["commit"]),
             ("Branch", result["branch"]),
             ("Worktree", result["worktree"]),
@@ -5691,6 +5887,31 @@ def _render_new_result(result: dict[str, Any]) -> str:
             f"{'Review' if result.get('copied_from') else 'Edit'} {path}",
             shlex.join(["expctl", "validate", experiment_id]),
         ],
+    )
+
+
+def _render_set_result(result: dict[str, Any]) -> str:
+    experiment_id = str(result["experiment_id"])
+    if not result["changed"]:
+        return f"{experiment_id} already has these values; nothing changed."
+
+    def cell(value: Any) -> str:
+        text = "(none)" if value is None else str(value)
+        return _fit_list_cell(_safe_list_cell(text), 48).rstrip()
+
+    return "\n".join(
+        [
+            f"CHANGED {experiment_id}",
+            _render_table(
+                ("FIELD", "BEFORE", "AFTER"),
+                [
+                    (item["field"], cell(item["before"]), cell(item["after"]))
+                    for item in result["changed"]
+                ],
+            ),
+            "",
+            _render_next_steps([shlex.join(["expctl", "validate", experiment_id])]),
+        ]
     )
 
 
@@ -6372,7 +6593,11 @@ def _render_report_result(result: dict[str, Any]) -> str:
             ("Missing", ", ".join(missing) if missing else None),
         ],
         next_steps=[
-            f"Fill in Observations and Conclusion in {path}",
+            *(
+                []
+                if result.get("conclusion")
+                else [f"Fill in Observations and Conclusion in {path}"]
+            ),
             shlex.join(["git", "add", str(result["result_path"])]) + " && git commit",
         ],
     )
@@ -7121,8 +7346,29 @@ class SharedState:
     # Requests with uncommitted changes, and those only in unpushed commits.
     uncommitted: frozenset[str] = frozenset()
     unpushed: frozenset[str] = frozenset()
-    # Experiments whose receipt changed upstream since this checkout pulled.
-    newer: frozenset[str] = frozenset()
+    # The upstream receipts that changed since this checkout pulled, by experiment.
+    newer: dict[str, dict[str, Any]] = dataclasses.field(default_factory=dict)
+
+
+def _upstream_receipts(
+    repo: Path, tracking: str, names: list[str]
+) -> dict[str, dict[str, Any]]:
+    """Read receipts from the upstream branch; an unreadable one is empty."""
+    paths = [name for name in names if PurePosixPath(name).name == "receipt.json"]
+    objects = _git_cat_file_batch(
+        repo, "--batch", [f"{tracking}:{path}" for path in paths]
+    )
+    receipts: dict[str, dict[str, Any]] = {}
+    for index, path in enumerate(paths):
+        content = objects[index][1] if objects and index < len(objects) else None
+        try:
+            receipt = json.loads(content or b"{}")
+        except ValueError:
+            receipt = {}
+        receipts[PurePosixPath(path).parent.name] = (
+            receipt if isinstance(receipt, dict) else {}
+        )
+    return receipts
 
 
 def _shared_state(repo: Path, config: Config) -> SharedState:
@@ -7180,11 +7426,7 @@ def _shared_state(repo: Path, config: Config) -> SharedState:
         behind=behind,
         uncommitted=uncommitted,
         unpushed=unpushed,
-        newer=frozenset(
-            path.parent.name
-            for path in map(PurePosixPath, newer)
-            if path.name == "receipt.json"
-        ),
+        newer=_upstream_receipts(repo, upstream.tracking, newer),
     )
 
 
@@ -7209,6 +7451,13 @@ def _submission_note(state: dict[str, Any]) -> str:
     return f"{note} {_elapsed(submitted_at)} ago"
 
 
+def _pull_step(shared: SharedState, experiment_id: str) -> str:
+    collected = shared.newer[experiment_id].get("status") == "collected"
+    return (
+        f"git pull; {shared.upstream} has its {'results' if collected else 'receipt'}"
+    )
+
+
 def _overview_step(
     repo: Path,
     config: Config,
@@ -7227,7 +7476,7 @@ def _overview_step(
         return None
     if folded == "requested":
         if experiment_id in shared.newer:
-            return "pull", f"git pull; {shared.upstream} already has its receipt"
+            return "pull", _pull_step(shared, experiment_id)
         place = _submission_place(repo, config, experiment_id)
         if place is None:
             return "submit", shlex.join(["expctl", "submit", reference])
@@ -7251,7 +7500,7 @@ def _overview_step(
         return "attention", shlex.join(["expctl", "status", reference])
     if place := _job_elsewhere(repo, config, experiment_id):
         if experiment_id in shared.newer:
-            return "pull", f"git pull; {shared.upstream} has a newer receipt"
+            return "pull", _pull_step(shared, experiment_id)
         # This host cannot tell whether the job has finished, so point to
         # where `status` can, and where `collect` will have to run.
         state = _stored_request_state(repo, config, experiment_id)
@@ -7279,9 +7528,12 @@ def _handoff_facts(
         created = dt.datetime.fromtimestamp(creation_times[experiment_id], dt.UTC)
         return {"requested_at": created.isoformat()}
     try:
-        receipt = _load_receipt(path)
+        return _receipt_facts(_load_receipt(path))
     except ExpctlError:
         return {}
+
+
+def _receipt_facts(receipt: dict[str, Any]) -> dict[str, str]:
     facts = {
         "job_id": receipt.get("job_id"),
         "submitted_by": receipt.get("submitted_by"),
@@ -7311,7 +7563,11 @@ def overview(repo: Path, config: Config) -> dict[str, Any]:
             repo, config, row, references[row["id"]], shared, creation_times
         )
         if step is not None:
-            facts = _handoff_facts(repo, config, row["id"], creation_times)
+            facts = (
+                _receipt_facts(shared.newer[row["id"]])
+                if step[0] == "pull"
+                else _handoff_facts(repo, config, row["id"], creation_times)
+            )
             experiments.append({**row, **facts, "stage": step[0], "next": step[1]})
     experiments.sort(key=lambda row: OVERVIEW_STAGES.index(row["stage"]))
     stages = Counter(row["stage"] for row in experiments)
@@ -7335,6 +7591,7 @@ def overview(repo: Path, config: Config) -> dict[str, Any]:
         "upstream": shared.upstream,
         "behind": shared.behind,
         "root": config.root,
+        "push_results": config.push_results,
     }
 
 
@@ -7439,6 +7696,19 @@ def _status_filter_argument(value: str) -> tuple[str, ...]:
     return statuses
 
 
+def _field_argument(value: str) -> tuple[str, str | None]:
+    name, separator, text = value.partition("=")
+    if not separator or not name.strip():
+        raise argparse.ArgumentTypeError(
+            f"{value!r} must look like NAME=VALUE, for example env.SEED=1"
+        )
+    return name.strip(), text
+
+
+def _unset_argument(value: str) -> tuple[str, str | None]:
+    return value.strip(), None
+
+
 def _positive_int(value: str) -> int:
     try:
         parsed = int(value)
@@ -7492,7 +7762,7 @@ def _select_list_rows(
 COMMAND_GROUPS = (
     ("Everyday, in order", ("new", "submit", "status", "collect", "report")),
     ("Inspect", ("list", "show", "logs", "validate")),
-    ("Change, repeat, finish", ("pin", "cancel", "rerun", "close", "clean")),
+    ("Change, repeat, finish", ("set", "pin", "cancel", "rerun", "close", "clean")),
     ("Set up", ("init", "doctor")),
 )
 
@@ -7602,6 +7872,24 @@ def _parser() -> argparse.ArgumentParser:
         help="copy every setting from this request instead of the template",
     )
     new.add_argument(
+        "--set",
+        dest="fields",
+        action="append",
+        default=[],
+        type=_field_argument,
+        metavar="NAME=VALUE",
+        help="change a setting, such as env.SEED=1 or metrics='loss accuracy'; "
+        "may be repeated",
+    )
+    new.add_argument(
+        "--unset",
+        dest="fields",
+        action="append",
+        type=_unset_argument,
+        metavar="NAME",
+        help="leave out a setting, such as env.SEED; may be repeated",
+    )
+    new.add_argument(
         "--allow-dirty",
         action="store_true",
         help="create the request even when changes are not included in HEAD",
@@ -7672,6 +7960,29 @@ def _parser() -> argparse.ArgumentParser:
         help="show all matching experiments, ignoring display.list_limit",
     )
 
+    change = subparsers.add_parser(
+        "set", help="change settings of a request that was not submitted yet"
+    )
+    change.add_argument("experiment_id", metavar="ID")
+    change.add_argument(
+        "fields",
+        nargs="*",
+        type=_field_argument,
+        metavar="NAME=VALUE",
+        help="a new value, such as env.SEED=1, title='...', or metrics='loss accuracy'",
+    )
+    change.add_argument(
+        "--unset",
+        action="append",
+        default=[],
+        type=_unset_argument,
+        metavar="NAME",
+        help="remove a setting, such as env.SEED; may be repeated",
+    )
+    change.add_argument(
+        "--json", action="store_true", help="emit JSON even in an interactive terminal"
+    )
+
     pin = subparsers.add_parser(
         "pin", help="move requests that were not submitted yet to the current HEAD"
     )
@@ -7701,7 +8012,18 @@ def _parser() -> argparse.ArgumentParser:
     show = subparsers.add_parser(
         "show", help="describe one validated request (JSON when redirected)"
     )
-    show.add_argument("experiment_id", metavar="ID")
+    shown = show.add_mutually_exclusive_group(required=True)
+    shown.add_argument("experiment_id", metavar="ID", nargs="?")
+    shown.add_argument(
+        "--template",
+        action="store_true",
+        help="print the template of new requests as JSON instead",
+    )
+    show.add_argument(
+        "--no-validate",
+        action="store_true",
+        help="print the request as JSON even when it is not valid",
+    )
     show.add_argument(
         "--json",
         action="store_true",
@@ -7877,6 +8199,11 @@ def _parser() -> argparse.ArgumentParser:
         help="scaffold results/<id>/report.md from the request, receipt, and metrics",
     )
     report.add_argument("experiment_id", metavar="ID")
+    report.add_argument(
+        "--conclusion",
+        metavar="TEXT",
+        help="write this conclusion instead of sections to fill in",
+    )
     report.add_argument(
         "--json", action="store_true", help="emit JSON even in an interactive terminal"
     )
@@ -8062,6 +8389,7 @@ def main(argv: list[str] | None = None) -> int:
                 allow_dirty=args.allow_dirty,
                 title=args.title,
                 source_id=args.source_id,
+                fields=args.fields,
             )
             _print_command_result(
                 result, _render_new_result(result), force_json=args.json
@@ -8099,6 +8427,16 @@ def main(argv: list[str] | None = None) -> int:
                 output = _render_list_tsv(rows, details=args.long)
             if output:
                 print(_stdout_safe(output))
+        elif args.command == "set":
+            if not (fields := [*args.unset, *args.fields]):
+                raise ExpctlError(
+                    "nothing to change; give NAME=VALUE or --unset NAME, for "
+                    f"example: expctl set {args.experiment_id} env.SEED=1"
+                )
+            result = set_fields(repo, config, args.experiment_id, fields)
+            _print_command_result(
+                result, _render_set_result(result), force_json=args.json
+            )
         elif args.command == "pin":
             result = pin_requests(
                 repo, config, args.experiment_ids, allow_dirty=args.allow_dirty
@@ -8164,6 +8502,12 @@ def main(argv: list[str] | None = None) -> int:
                 )
             else:
                 print(f"valid: {args.experiment_id}")
+        elif args.command == "show" and args.template:
+            _, template = _read_toml(_template_path(repo, config))
+            print(json.dumps(template, indent=2, ensure_ascii=True))
+        elif args.command == "show" and args.no_validate:
+            _, request = _read_toml(request_path(repo, config, args.experiment_id))
+            print(json.dumps(request, indent=2, ensure_ascii=True))
         elif args.command == "show":
             request, _ = load_request(repo, config, args.experiment_id)
             if sys.stdout.isatty() and not args.json:
@@ -8357,7 +8701,9 @@ def main(argv: list[str] | None = None) -> int:
                 force_json=args.json,
             )
         elif args.command == "report":
-            result = report_request(repo, config, args.experiment_id)
+            result = report_request(
+                repo, config, args.experiment_id, conclusion=args.conclusion
+            )
             _print_command_result(
                 result, _render_report_result(result), force_json=args.json
             )

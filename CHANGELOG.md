@@ -1,5 +1,51 @@
 # Changelog
 
+## Unreleased
+
+- `expctl new` takes `--set NAME=VALUE` and `--unset NAME`, so a variation of an
+  earlier request is one command: `expctl new lr-high --from lr-sweep --title
+  "Higher learning rate" --set env.LR=3e-3`. Names are the ones in the file,
+  without the backend's table: `title`, `question`, `script`, `env.NAME`, `args`,
+  `metrics`, `log_glob`, `notes.NAME`. A list is a TOML array or words as in a
+  shell.
+- Added `expctl set <id> NAME=VALUE...`, which changes a request that was not
+  submitted yet and shows the old and new values. Everything else in the file
+  keeps its bytes, and a change that would make the request malformed is
+  refused.
+- `new` no longer counts uncommitted requests and results as changes that the
+  pinned commit lacks, so several requests can be written one after the other.
+  `pin` ignores uncommitted results as well, not only requests.
+- `expctl show --template` prints the template of new requests as JSON, and
+  `expctl show <id> --no-validate` prints a request that is not valid yet.
+- `expctl report <id> --conclusion TEXT` writes a finished report in one command
+  instead of sections to fill in.
+- The overview reads receipts that are on the upstream branch but not pulled. Its
+  `next` tells results from a job that was only submitted, and its JSON has the
+  same facts as after a pull. `push_results` in the JSON says whether the
+  repository pushes results by itself.
+- VS Code extension 0.2.0, which needs these commands, follows the handoff:
+  - The view has three groups instead of one for every stage: *Your Turn*, *In
+    Progress*, and *Done*. The state of each experiment is told in words, and long
+    groups show their newest experiments first and the rest on request.
+  - Selecting an experiment opens a page that says how far it is, with one button
+    for the next step. A request that was not pushed is shown in full, to check
+    what an agent wrote.
+  - Pushing an experiment asks nothing more, unless other commits go along. The
+    *Push* row at the top of the view covers every request, report, closed
+    experiment, and other result. When the remote has moved on, it offers to pull
+    and push again.
+  - After a push, it copies the commands that the runner needs, from submitting the
+    jobs to sending back the results.
+  - When results arrive on the remote, one click on the notification pulls and
+    shows them, next to the decision rule and the metrics of other experiments.
+    The page takes the conclusion, which one click saves and pushes.
+  - A form creates a request from an earlier one or changes one that was not
+    submitted, and commits and pushes it with the same click. It suggests
+    scripts, the variables that the script reads, and its log files, and marks
+    what differs from the earlier request.
+  - Several experiments can be selected and pinned, closed, or pushed at once,
+    and requests and reports have buttons above their first line.
+
 ## 0.15.0 — 2026-12-22
 
 - The JSON of the bare `expctl` overview says more about each experiment, as

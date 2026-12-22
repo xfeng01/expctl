@@ -1,29 +1,44 @@
 # expctl for VS Code
 
-See how far each experiment is that you hand to somebody else with
-[expctl](https://github.com/xfeng01/expctl): which requests still have to be
-pushed, which wait to be submitted, which job runs since when, and which results
-have arrived.
+Hand experiments to somebody else with [expctl](https://github.com/xfeng01/expctl)
+without leaving the editor: check the requests that you or an agent wrote, push them
+with one click, and read the results when they come back.
 
-![The Experiments view](media/screenshot.png)
+![The page of an experiment](media/screenshot.png)
 
 The view opens for every folder with an `expctl.toml` in it.
 
 ## What it does
 
-- **Groups experiments by what happens next.** The number on the icon counts
-  those waiting for you. Hover over one for its question and decision rule,
-  select it for its report, metrics, or request, and expand it for all its files.
-- **Tells you when something happened**: a job was submitted, results arrived, or
-  the remote has news that you have not pulled, with a button to pull. News
-  arrive with a fetch, so turn on `git.autofetch` or use the refresh button.
-- **Pushes requests.** *Commit and Push* commits only the request files. Before it
-  pushes, it validates them, lists the other commits that go along, and warns
-  when a pinned commit is on no remote branch.
-- **Checks requests as you save them.** What `expctl validate` finds is marked in
-  the file, including values left over from the template.
-- **Creates, pins, reruns, and closes** requests, and starts reports, from the
-  context menu.
+1. **Check and push.** Requests that nobody else has yet are listed under *Your Turn*.
+   Select one to read its question, decision rule, and what will run, and press *Push*:
+   the request is validated, committed on its own, and pushed. *Push* at the top of the
+   view does it for all of them. It warns when a pinned commit is on no remote branch,
+   names other commits that go along, and offers to pull when the remote has moved on.
+2. **Tell the runner.** After the push, *Copy Commands for the Runner* has all that they
+   need, from submitting the jobs to sending back the results.
+3. **Wait.** Experiments that somebody else has to submit or run are under *In Progress*.
+   You are notified when a job was submitted. News arrive with a fetch, so turn on
+   `git.autofetch` or use the refresh button.
+4. **Read the results.** When they arrive, press *View* in the notification to pull and see
+   them. Compare the metrics with those of other experiments, write the conclusion
+   below them, and *Save and Push*.
+
+There is more when you need it:
+
+- **New Experiment**, the plus sign, opens a form that starts with the settings of your
+  newest request, or of any other. Change what is different, and *Create and Push*. The
+  form suggests the scripts in the repository, the variables that a script reads with
+  their defaults, and where it logs, and marks what differs from the earlier request.
+  What rarely changes is under *More Settings*.
+
+  ![The form for a new experiment](media/form.png)
+
+- **Request files** are checked as you save them, and what `expctl validate` finds
+  is marked. Requests and reports have buttons above their first line to push and
+  edit them.
+- **The context menu** edits, reruns, and closes experiments, and moves requests to the
+  current code. Select several to do it for all of them.
 
 In a window on the machine that runs the jobs (Remote - SSH), it also collects
 results and follows logs in a terminal. *Submit* only types the command there; you
@@ -32,8 +47,7 @@ press Enter, because it takes compute.
 ## Requirements
 
 - [expctl](https://github.com/xfeng01/expctl#install) on the machine that has the
-  repository, 0.14.0 or newer. If VS Code does not find it, set `expctl.path`.
-  With 0.14.0 itself, the view does not say who submitted a job and when.
+  repository, 0.16.0 or newer. If VS Code does not find it, set `expctl.path`.
 - The built-in Git extension.
 
 ## Settings

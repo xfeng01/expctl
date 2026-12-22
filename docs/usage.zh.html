@@ -371,15 +371,19 @@ expctl new lr-sweep --title "Learning-rate sweep"   # 自动补上当天日期</
       只写短名时自动加上当天日期前缀；<code>--title</code> 直接填好标题。<code>rerun --as</code> 同样接受只写短名的新 ID。
       想在新代码上重复以前的实验时，用 <code>--from</code> 复制已有请求：
 <pre data-lang="bash"><code>expctl new lr-sweep-v2 --from lr-sweep</code></pre>
-      新请求沿用原请求的问题、判定规则、后端、环境变量、输出和备注，只替换 ID、branch、commit（当前 <code>HEAD</code>）和 worktree 名称，并去掉 <code>rerun_of</code>/<code>rerun_reason</code>。代码不变的重跑仍用 <code>rerun</code>。</li>
+      新请求沿用原请求的问题、判定规则、后端、环境变量、输出和备注，只替换 ID、branch、commit（当前 <code>HEAD</code>）和 worktree 名称，并去掉 <code>rerun_of</code>/<code>rerun_reason</code>。代码不变的重跑仍用 <code>rerun</code>。
+      只改几项设置时，不用打开文件：
+<pre data-lang="bash"><code>expctl new lr-high --from lr-sweep --title "提高学习率" --set env.LR=3e-3
+expctl set lr-high env.SEED=1 metrics='loss accuracy' --unset env.WARMUP</code></pre>
+      <code>new --set</code> 在创建时修改，<code>set</code> 修改还没有提交作业的请求，并列出每一项的旧值和新值。字段名和文件里一致，省去后端的表名：<code>title</code>、<code>question</code>、<code>decision_rule</code>、<code>script</code>、<code>env.NAME</code>、<code>log_glob</code>、<code>metrics</code>、<code>notes.NAME</code>，SLURM 还有 <code>max_concurrent_nodes</code>，local 还有 <code>args</code> 和 <code>gpus</code>。列表可以写成 TOML 数组，也可以像 shell 参数那样用空格分开。文件里的注释、顺序和换行都保持原样。</li>
       <li>提交作业之前又改了代码时，先提交代码，再把请求重新固定到当前 <code>HEAD</code>：
 <pre data-lang="bash"><code>expctl pin 'lr-*'</code></pre>
-      <code>pin</code> 只改 <code>code.commit</code> 和 <code>code.branch</code>，文件其余内容一个字节都不动；已有回执的请求不会被修改。工作树里除请求文件以外还有未提交改动时会拒绝，<code>--allow-dirty</code> 可以跳过。</li>
+      <code>pin</code> 只改 <code>code.commit</code> 和 <code>code.branch</code>，文件其余内容一个字节都不动；已有回执的请求不会被修改。工作树里除请求和结果文件以外还有未提交改动时会拒绝，<code>--allow-dirty</code> 可以跳过。</li>
       <li>编辑生成的请求，填写实验问题、判定规则、输出和指标，并且只保留 <code>[slurm]</code> 或 <code>[local]</code> 其中一种后端，然后验证：
 <pre data-lang="bash"><code>expctl validate 20260901-lr-sweep</code></pre></li>
       <li>将请求文件提交并推送到 Git 仓库。</li>
     </ol>
-    <p>若工作树存在未提交改动，<code>new</code> 默认拒绝创建，因为这些内容不属于固定的 <code>HEAD</code>。应先提交或暂存；只有明确接受风险时才使用 <code>--allow-dirty</code>。</p>
+    <p>若工作树存在未提交改动，<code>new</code> 默认拒绝创建，因为这些内容不属于固定的 <code>HEAD</code>；请求和结果文件除外，作业不会从固定的提交里读它们。应先提交或暂存；只有明确接受风险时才使用 <code>--allow-dirty</code>。</p>
     <p><code>validate</code> 会检查请求格式、固定提交和脚本。SLURM 脚本必须满足仓库策略；local 脚本必须在固定提交中带可执行位。交互终端会显示后端、commit、脚本、环境变量、日志、指标和依赖摘要。</p>
     <p><code>expctl validate --all</code> 按 ID 从旧到新一次校验全部请求文件（与 <code>list</code> 一样使用批量 Git 查询），逐个列出无效请求及原因，有任何无效请求时退出码为非零，适合放进 CI 或 pre-commit 钩子。</p>
 
@@ -438,7 +442,7 @@ Every command, by workflow stage: expctl --help</code></pre>
     </div>
     <p><code>[slurm]</code> 请求要在有 <code>sbatch</code> 的机器上提交，<code>[local]</code> 请求可以在任意 Linux 主机上提交。别人能看到什么，是按最近一次 <code>git fetch</code> 的结果判断的，<code>expctl</code> 不会为此联网；上游分支有本机没拉的提交时会另外提示。命令里用短名指代请求，只有和其他请求重名时才写完整 ID；同一阶段有多个请求时，还会给出 <code>expctl submit --all</code> 或 <code>expctl collect --all</code>。输出到管道或文件时是 JSON，每行带 <code>stage</code> 和 <code>next</code> 字段。<code>expctl --help</code> 按工作流阶段分组列出全部命令。</p>
 
-    <p>也可以在 VS Code 侧边栏里看同样的内容：<a href="../vscode/README.md">VS Code 插件</a>会按阶段列出实验，在作业被提交或结果到达时通知你，并能一键提交并推送请求。</p>
+    <p>也可以在 VS Code 里完成这些事：<a href="../vscode/README.md">VS Code 插件</a>列出你或 AI 写好的请求，过目后点一下就推送，并复制要发给对方的命令；对方把结果推回来时会通知你，点“查看”就能看到指标，结论也直接在页面上写。</p>
 
     <p>在执行主机上的项目仓库里：</p>
 <pre data-lang="bash"><code>git pull --ff-only
@@ -476,7 +480,7 @@ expctl collect --all [--worktree-root &lt;dir&gt;]</code></pre>
 
     <h3>生成并填写报告</h3>
 <pre data-lang="bash"><code>expctl report &lt;id&gt;</code></pre>
-    <p><code>report</code> 根据请求、回执和 <code>metrics.json</code> 创建 <code>results/&lt;id&gt;/report.md</code>：包含运行事实、原始问题和判定规则、按日志分列的指标表与缺失指标，并留出 Observations 和 Conclusion 供人工填写。已有报告不会被覆盖。报告存在后，<code>list</code> 和 <code>status</code> 显示 <code>reviewed</code>；审阅原始日志并填好结论后，再提交并推送结果目录。</p>
+    <p><code>report</code> 根据请求、回执和 <code>metrics.json</code> 创建 <code>results/&lt;id&gt;/report.md</code>：包含运行事实、原始问题和判定规则、按日志分列的指标表与缺失指标，并留出 Observations 和 Conclusion 供人工填写；用 <code>--conclusion &lt;结论&gt;</code> 则直接写入结论，不留空节。已有报告不会被覆盖。报告存在后，<code>list</code> 和 <code>status</code> 显示 <code>reviewed</code>；审阅原始日志并填好结论后，再提交并推送结果目录。</p>
 
     <h3>清理 worktree</h3>
 <pre data-lang="bash"><code>expctl clean &lt;id&gt; --dry-run
@@ -577,12 +581,14 @@ push_results = false</code></pre>
         <tr><td><code>expctl</code></td><td>列出所有还没有结束的实验及各自的下一步命令；重定向时输出 JSON</td></tr>
         <tr><td><code>expctl init</code></td><td>补齐配置和 <code>paths.root</code> 指定的目录结构</td></tr>
         <tr><td><code>expctl doctor [--backend local|slurm] [--cluster] [--json]</code></td><td>检查仓库和两个后端；选择后端时对应检查计入退出码</td></tr>
-        <tr><td><code>expctl new &lt;id&gt; [--from &lt;id&gt;] [--title &lt;text&gt;] [--allow-dirty] [--json]</code></td><td>从模板（或用 <code>--from</code> 从已有请求）创建请求并固定当前 <code>HEAD</code>；只写短名时自动加当天日期；默认拒绝未提交改动</td></tr>
+        <tr><td><code>expctl new &lt;id&gt; [--from &lt;id&gt;] [--title &lt;text&gt;] [--set &lt;name&gt;=&lt;value&gt;]... [--unset &lt;name&gt;]... [--allow-dirty] [--json]</code></td><td>从模板（或用 <code>--from</code> 从已有请求）创建请求并固定当前 <code>HEAD</code>；<code>--set</code>/<code>--unset</code> 修改单项设置；只写短名时自动加当天日期；默认拒绝未提交改动</td></tr>
+        <tr><td><code>expctl set &lt;id&gt; &lt;name&gt;=&lt;value&gt;... [--unset &lt;name&gt;]... [--json]</code></td><td>修改还没有提交作业的请求的单项设置，例如 <code>env.LR=3e-3</code></td></tr>
         <tr><td><code>expctl list [--table|--tsv|--json] [-l|--long] [--status &lt;states&gt;] [--sort newest|oldest] [--limit &lt;n&gt;|--all] [--no-color]</code></td><td>列出请求及实时状态；默认数量可由 <code>display.list_limit</code> 配置，<code>--all</code> 显示全部；<code>--long</code> 增加后端、作业号、提交时间和执行主机列</td></tr>
         <tr><td><code>expctl pin &lt;id&gt;... [--allow-dirty] [--json]</code></td><td>把还没有提交的请求重新固定到当前 <code>HEAD</code></td></tr>
         <tr><td><code>expctl validate &lt;id&gt;... [--json]</code></td><td>验证请求、固定提交和作业脚本策略</td></tr>
         <tr><td><code>expctl validate --all [--json]</code></td><td>校验全部请求并列出无效项；有无效请求时退出码非零，适合 CI</td></tr>
-        <tr><td><code>expctl show &lt;id&gt; [--json]</code></td><td>终端下显示请求摘要（问题、判定规则、代码、后端、输出、已记录状态和下一步）；重定向或 <code>--json</code> 时输出 JSON</td></tr>
+        <tr><td><code>expctl show &lt;id&gt; [--json]</code></td><td>终端下显示请求摘要（问题、判定规则、代码、后端、输出、已记录状态和下一步）；重定向或 <code>--json</code> 时输出 JSON；<code>--no-validate</code> 也能输出还不合格的请求</td></tr>
+        <tr><td><code>expctl show --template</code></td><td>以 JSON 输出新请求的模板</td></tr>
         <tr><td><code>expctl submit &lt;id&gt;... [--no-push] [--json]</code></td><td>准备 worktree，并通过请求声明的后端启动作业</td></tr>
         <tr><td><code>expctl submit &lt;id&gt; --backend local|slurm</code></td><td>覆盖请求声明的后端；<code>--backend local</code> 在本机运行 <code>[slurm]</code> 请求的脚本</td></tr>
         <tr><td><code>expctl submit &lt;id&gt; --dry-run</code></td><td>验证并预览提交，不创建资源或启动作业</td></tr>
@@ -597,7 +603,7 @@ push_results = false</code></pre>
         <tr><td><code>expctl close &lt;id&gt;... --reason &lt;text&gt; [--json]</code></td><td>了结不会再继续的实验并记录原因</td></tr>
         <tr><td><code>expctl close &lt;id&gt;... --undo [--json]</code></td><td>重新打开已了结的实验</td></tr>
         <tr><td><code>expctl clean &lt;id&gt; [--dry-run] [--worktree-root DIR] [--json]</code></td><td>收集后验证并删除 detached worktree，不删除结果证据</td></tr>
-        <tr><td><code>expctl report &lt;id&gt; [--json]</code></td><td>从请求、回执和指标生成 <code>results/&lt;id&gt;/report.md</code> 骨架；已存在时拒绝覆盖</td></tr>
+        <tr><td><code>expctl report &lt;id&gt; [--conclusion &lt;text&gt;] [--json]</code></td><td>从请求、回执和指标生成 <code>results/&lt;id&gt;/report.md</code> 骨架，或用 <code>--conclusion</code> 直接写入结论；已存在时拒绝覆盖</td></tr>
         <tr><td><code>expctl rerun &lt;id&gt; [--as &lt;new-id&gt;] [--reason &lt;text&gt;] [--json]</code></td><td>把已提交请求复制为新 ID，保留 commit 和 worktree，供再次提交</td></tr>
       </tbody>
     </table>

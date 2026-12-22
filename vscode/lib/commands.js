@@ -1,27 +1,27 @@
 'use strict';
 
 const vscode = require('vscode');
-const { CommandError, configuredPath } = require('./cli');
-const { requestMessage, shortName } = require('./model');
-const { mainFile } = require('./tree');
+const { CommandError, configuredPath, describeError } = require('./cli');
+const { actionsFor, kindOf, shortName } = require('./model');
+const { RequestForm } = require('./requestForm');
+const { copyCommands, pull, share } = require('./share');
 
 const { t } = vscode.l10n;
 
 /**
  * @typedef {import('./repository').Repository} Repository
  * @typedef {import('./tree').ExperimentNode} ExperimentNode
- * @typedef {import('./tree').GroupNode} GroupNode
+ * @typedef {import('./tree').Node} Node
  */
 
-/**
- * The Git extension hides what Git said behind "Failed to execute git".
- * @param {any} error
- */
-function describeError(error) {
-  if (error?.gitErrorCode === 'PushRejected') {
-    return t('The remote has commits that this branch lacks. Pull, then push again.');
+/** @param {vscode.Uri} uri */
+async function exists(uri) {
+  try {
+    await vscode.workspace.fs.stat(uri);
+    return true;
+  } catch {
+    return false;
   }
-  return String(error?.stderr || error?.message || error).trim();
 }
 
 /** @param {vscode.Uri} uri */
@@ -40,18 +40,6 @@ function runInTerminal(repository, command, { execute = true } = {}) {
     vscode.window.createTerminal({ name, cwd: repository.folder.uri });
   terminal.show();
   terminal.sendText(command.replace(/^expctl\b/, () => configuredPath()), execute);
-}
-
-/** @param {Repository} repository @param {string} title @param {() => Promise<unknown>} task */
-async function withProgress(repository, title, task) {
-  try {
-    await vscode.window.withProgress(
-      { location: vscode.ProgressLocation.Notification, title },
-      task,
-    );
-  } finally {
-    void repository.refresh();
-  }
 }
 
 /**
@@ -76,41 +64,12 @@ async function allowingDirty(repository, args) {
   }
 }
 
-/** @param {Repository} repository @param {string} [source] */
-async function newRequest(repository, source) {
-  const name = await vscode.window.showInputBox({
-    title: source ? t('New Request from {0}', shortName(source)) : t('New Request'),
-    prompt: t('A short name, such as lr-sweep. Today\'s date is added in front.'),
-    validateInput: (value) =>
-      /^[a-z0-9][a-z0-9-]*$/.test(value)
-        ? undefined
-        : t('Use lowercase letters, digits, and hyphens.'),
-  });
-  if (!name) {
-    return;
-  }
-  const title = await vscode.window.showInputBox({
-    title: t('Title of {0}', name),
-    prompt: t('What the experiment is about, in one line. You can also fill it in later.'),
-  });
-  if (title === undefined) {
-    return;
-  }
-  const args = ['new', name];
-  if (title.trim()) {
-    args.push('--title', title.trim());
-  }
-  if (source) {
-    args.push('--from', source);
-  }
-  const created = await allowingDirty(repository, args);
-  if (created) {
-    await open(vscode.Uri.joinPath(repository.folder.uri, created.path));
-  }
-}
-
-/** @param {Repository} repository @param {string} id */
-async function rerun(repository, id) {
+/**
+ * @param {Repository} repository
+ * @param {string} id
+ * @param {(repository: Repository, id: string) => Promise<unknown>} show
+ */
+async function rerun(repository, id, show) {
   const reason = await vscode.window.showInputBox({
     title: t('Run {0} Again', shortName(id)),
     prompt: t('Why? The reason is recorded in the new request, which keeps the same code.'),
@@ -118,99 +77,30 @@ async function rerun(repository, id) {
   if (reason === undefined) {
     return;
   }
-  const args = ['rerun', id, ...(reason.trim() ? ['--reason', reason.trim()] : [])];
+  const args = ['rerun', id, ...(reason.trim() ? [`--reason=${reason.trim()}`] : [])];
   const created = await repository.json(...args);
-  await open(vscode.Uri.joinPath(repository.folder.uri, created.path));
+  await repository.refresh();
+  await show(repository, created.experiment_id);
 }
 
-/** @param {Repository} repository @param {string} id */
-async function close(repository, id) {
+/** @param {Repository} repository @param {string[]} ids */
+async function close(repository, ids) {
   const reason = await vscode.window.showInputBox({
-    title: t('Close {0}', shortName(id)),
+    title:
+      ids.length === 1
+        ? t('Close {0}', shortName(ids[0]))
+        : t('Close {0} Experiments', ids.length),
     prompt: t('Why will it not go any further? The request and results are kept.'),
     validateInput: (value) => (value.trim() ? undefined : t('A reason is needed.')),
   });
   if (!reason) {
     return;
   }
-  const result = await repository.json('close', id, '--reason', reason.trim());
+  const result = await repository.json('close', ...ids, `--reason=${reason.trim()}`);
   const warnings = result.closed.flatMap((/** @type {{ warning?: string }} */ item) => item.warning ?? []);
   if (warnings.length) {
-    void vscode.window.showWarningMessage(warnings.join('\n'));
+    void vscode.window.showWarningMessage([...new Set(warnings)].join('\n'));
   }
-}
-
-/**
- * Commit these requests, and only them, and push the branch. Pushing takes
- * every other unpushed commit along, so the question names those.
- * @param {Repository} repository @param {string[]} ids
- */
-async function share(repository, ids) {
-  for (const id of ids) {
-    await repository.expctl('validate', id);
-  }
-  const files = ids.map((id) => repository.requestUri(id).fsPath);
-  const upstream = repository.overview?.upstream;
-  if (!upstream) {
-    throw new CommandError(t('This branch follows no remote branch. Publish it first.'));
-  }
-  const changed = await repository.git('status', '--porcelain', '--', ...files);
-  const others = await repository.git('log', '--format=%h %s', '@{upstream}..HEAD');
-  const details = [ids.join('\n')];
-  if (others) {
-    details.push(t('These commits are pushed as well:') + `\n${others}`);
-  }
-  for (const id of ids) {
-    const { code } = await repository.json('show', id, '--json');
-    if (!(await isReachable(repository, code.commit))) {
-      details.push(
-        t(
-          'Commit {0}, which {1} is pinned to, is on no remote branch, so the runner cannot fetch it.',
-          code.commit.slice(0, 7),
-          shortName(id),
-        ),
-      );
-    }
-  }
-  const proceed = changed ? t('Commit and Push') : t('Push');
-  const answer = await vscode.window.showInformationMessage(
-    ids.length === 1
-      ? t('Push 1 request to {0}?', upstream)
-      : t('Push {0} requests to {1}?', ids.length, upstream),
-    { modal: true, detail: details.join('\n\n') },
-    proceed,
-  );
-  if (answer !== proceed) {
-    return;
-  }
-  await withProgress(repository, t('Pushing to {0}…', upstream), async () => {
-    if (changed) {
-      await repository.git('add', '--', ...files);
-      // Naming the files keeps whatever else is staged out of the commit.
-      await repository.git('commit', '-m', requestMessage(ids), '--', ...files);
-    }
-    await (await repository.gitRepository()).push();
-  });
-}
-
-/**
- * Whether a commit gets to the remote with this push or is already there.
- * @param {Repository} repository @param {string} commit
- */
-async function isReachable(repository, commit) {
-  try {
-    await repository.git('merge-base', '--is-ancestor', commit, 'HEAD');
-    return true;
-  } catch {
-    return (await repository.git('branch', '--remotes', '--contains', commit)) !== '';
-  }
-}
-
-/** @param {Repository} repository */
-async function pull(repository) {
-  await withProgress(repository, t('Pulling…'), async () =>
-    (await repository.gitRepository()).pull(),
-  );
 }
 
 /** Look for news on the remote, then ask expctl. @param {Repository} repository */
@@ -227,8 +117,11 @@ async function fetchAndRefresh(repository) {
 /**
  * @param {() => Repository[]} repositories
  * @param {vscode.LogOutputChannel} log
+ * @param {import('./experimentPage').ExperimentPage} page
+ * @param {import('./tree').ExperimentTree} tree
+ * @param {vscode.Uri} extensionUri
  */
-function registerCommands(repositories, log) {
+function registerCommands(repositories, log, page, tree, extensionUri) {
   /** @type {vscode.Disposable[]} */
   const registered = [];
 
@@ -277,40 +170,105 @@ function registerCommands(repositories, log) {
   const onExperiment = (name, action) =>
     register(name, (/** @type {ExperimentNode} */ node) => action(node.repository, node.row.id, node));
 
-  /** @param {(repository: Repository, id: string) => Promise<unknown>} action */
-  const thenRefresh = (action) => async (/** @type {Repository} */ repository, /** @type {string} */ id) => {
-    await action(repository, id);
+  /**
+   * The experiments that a command is for: those in a group or a selection, or one.
+   * @param {string} name @param {Node} node @param {Node[]} [selected]
+   */
+  const targets = (name, node, selected) => {
+    const { repository } = node;
+    if (node.kind === 'group' || node.kind === 'batch') {
+      return node.rows.filter((row) => actionsFor(kindOf(row)).includes(name)).map((row) => row.id);
+    }
+    return (selected?.length ? selected : [node]).flatMap((item) =>
+      item.kind === 'experiment' &&
+      item.repository === repository &&
+      (item === node || actionsFor(kindOf(item.row)).includes(name))
+        ? [item.row.id]
+        : [],
+    );
+  };
+
+  /** @param {string} name @param {(repository: Repository, ids: string[]) => unknown} action */
+  const onExperiments = (name, action) =>
+    register(name, (/** @type {Node} */ node, /** @type {Node[] | undefined} */ selected) =>
+      action(node.repository, targets(name, node, selected)),
+    );
+
+  /** @param {(repository: Repository, ids: string[]) => Promise<unknown>} action */
+  const thenRefresh = (action) => async (/** @type {Repository} */ repository, /** @type {string[]} */ ids) => {
+    await action(repository, ids);
     await repository.refresh();
   };
 
-  register('showOutput', () => log.show());
-  register('refresh', () => Promise.all(repositories().map(fetchAndRefresh)));
-  onRepository('new', newRequest);
-  onRepository('pull', pull);
+  /** @param {Repository} repository @param {string} id */
+  const show = (repository, id) => page.show(repository, id);
+  /** @param {Repository} repository @param {{ edit?: string, source?: string }} options */
+  const openForm = (repository, options) =>
+    RequestForm.open(extensionUri, repository, (id) => show(repository, id), options);
 
-  onExperiment('open', async (repository, id) => open(await mainFile(repository, id)));
+  register('showOutput', () => log.show());
+  register('showAll', (/** @type {import('./tree').MoreNode} */ node) => tree.showAll(node));
+  register('refresh', () => Promise.all(repositories().map(fetchAndRefresh)));
+  onRepository('new', (repository) => openForm(repository, {}));
+  register('share', async (/** @type {Node | undefined} */ node, /** @type {Node[] | undefined} */ selected) => {
+    const repository = node?.repository ?? (await choose());
+    if (repository) {
+      const some = node?.kind === 'experiment';
+      await share(repository, some ? { ids: targets('share', node, selected) } : {});
+    }
+  });
+
+  register('pull', async (/** @type {Node | undefined} */ node) => {
+    const repository = node?.repository ?? (await choose());
+    if (repository) {
+      await pull(repository);
+      if (node?.kind === 'experiment') {
+        await (repository.running ?? repository.refresh());
+        await show(repository, node.row.id);
+      }
+    }
+  });
+
+  // Keep the focus in the tree, so that the arrow keys go on to the next one.
+  onExperiment('open', (repository, id) => page.show(repository, id, true));
   onExperiment('openRequest', (repository, id) => open(repository.requestUri(id)));
   onExperiment('copyId', (_, id) => vscode.env.clipboard.writeText(id));
-  onExperiment('newFrom', newRequest);
-  onExperiment('rerun', rerun);
-  onExperiment('close', thenRefresh(close));
-  onExperiment('reopen', thenRefresh((repository, id) => repository.json('close', id, '--undo')));
-  onExperiment('pin', thenRefresh((repository, id) => allowingDirty(repository, ['pin', id])));
-  onExperiment('share', (repository, id) => share(repository, [id]));
-  register('shareAll', (/** @type {GroupNode} */ { repository, stage }) => {
-    const rows = repository.overview?.experiments ?? [];
-    return share(repository, rows.filter((row) => row.stage === stage).map((row) => row.id));
+  onExperiment('newFrom', (repository, id) => openForm(repository, { source: id }));
+  onExperiment('edit', (repository, id) => openForm(repository, { edit: id }));
+  onExperiment('rerun', (repository, id) => rerun(repository, id, show));
+  onExperiments('close', thenRefresh(close));
+  onExperiments('reopen', thenRefresh((repository, ids) => repository.json('close', ...ids, '--undo')));
+  onExperiments('pin', thenRefresh((repository, ids) => allowingDirty(repository, ['pin', ...ids, '--json'])));
+  onExperiments('copyCommands', copyCommands);
+  onExperiment('report', (repository, id) => page.write(repository, id));
+  register('saveReport', async (/** @type {ExperimentNode} */ { repository, row }, /** @type {string} */ conclusion) => {
+    // With `=`, because a text can start with a dash.
+    await repository.json('report', row.id, `--conclusion=${conclusion}`);
+    try {
+      await share(repository, { ids: [row.id] });
+    } finally {
+      await (repository.running ?? repository.refresh());
+    }
   });
-  onExperiment('report', async (repository, id) => {
-    const { path } = await repository.json('report', id);
-    await open(vscode.Uri.joinPath(repository.folder.uri, path));
+  onExperiment('editReport', async (repository, id) => {
+    const report = repository.uri('results', id, 'report.md');
+    if (!(await exists(report))) {
+      await repository.json('report', id);
+    }
+    await vscode.window.showTextDocument(report, {
+      // Next to the page, which has the question and the metrics.
+      viewColumn: page.panel?.active ? vscode.ViewColumn.Beside : vscode.ViewColumn.Active,
+      preview: false,
+    });
   });
 
   // Submitting takes compute, so the user presses Enter.
-  onExperiment('submit', (repository, id) =>
-    runInTerminal(repository, `expctl submit ${id}`, { execute: false }),
+  onExperiments('submit', (repository, ids) =>
+    runInTerminal(repository, `expctl submit ${ids.join(' ')}`, { execute: false }),
   );
-  onExperiment('collect', (repository, id) => runInTerminal(repository, `expctl collect ${id}`));
+  onExperiments('collect', (repository, ids) =>
+    runInTerminal(repository, `expctl collect ${ids.join(' ')}`),
+  );
   onExperiment('followLogs', (repository, id) =>
     runInTerminal(repository, `expctl logs ${id} --follow`),
   );

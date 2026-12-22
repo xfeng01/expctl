@@ -2,6 +2,8 @@
 
 const vscode = require('vscode');
 const { registerCommands } = require('./lib/commands');
+const { ExperimentPage } = require('./lib/experimentPage');
+const { provideLenses } = require('./lib/lenses');
 const { countYours, displayNames, news } = require('./lib/model');
 const { watchProblems } = require('./lib/problems');
 const { Repository } = require('./lib/repository');
@@ -18,8 +20,9 @@ async function activate(context) {
   const tree = new ExperimentTree();
   const view = vscode.window.createTreeView('expctl.experiments', {
     treeDataProvider: tree,
-    showCollapseAll: true,
+    canSelectMany: true,
   });
+  const page = new ExperimentPage(context.extensionUri);
 
   /** @type {Map<string, { repository: Repository, resources: vscode.Disposable[] }>} */
   const known = new Map();
@@ -58,17 +61,6 @@ async function activate(context) {
       const names = [...displayNames(rows.map((row) => row.id)).values()].join(', ');
       const [first] = rows;
       switch (kind) {
-        case 'upstream': {
-          const pull = t('Pull');
-          void vscode.window
-            .showInformationMessage(t('There is news on the remote about {0}.', names), pull)
-            .then((answer) => {
-              if (answer) {
-                void vscode.commands.executeCommand('expctl.pull', { repository });
-              }
-            });
-          break;
-        }
         case 'submitted':
           void vscode.window.showInformationMessage(
             rows.length === 1 && first.submitted_by && first.job_id
@@ -79,9 +71,19 @@ async function activate(context) {
         case 'finished':
           void vscode.window.showInformationMessage(t('Finished, ready to collect: {0}.', names));
           break;
-        case 'results':
-          void vscode.window.showInformationMessage(t('Results have arrived for {0}.', names));
+        case 'results': {
+          const look = t('View');
+          const pulled = rows.every((row) => row.stage !== 'pull');
+          void vscode.window
+            .showInformationMessage(t('Results have arrived for {0}.', names), look)
+            .then((answer) => {
+              if (answer) {
+                const node = { kind: 'experiment', repository, row: first, name: names };
+                void vscode.commands.executeCommand(pulled ? 'expctl.open' : 'expctl.pull', node);
+              }
+            });
           break;
+        }
       }
     }
   };
@@ -110,6 +112,7 @@ async function activate(context) {
           repository.onDidChange((change) => {
             render();
             announce(repository, change);
+            void page.update(repository);
           }),
         );
         void repository.refresh();
@@ -140,7 +143,9 @@ async function activate(context) {
   context.subscriptions.push(
     log,
     view,
-    registerCommands(repositories, log),
+    page,
+    registerCommands(repositories, log, page, tree, context.extensionUri),
+    provideLenses(repositories, tree.onDidChangeTreeData),
     watchProblems(repositories),
     view.onDidChangeVisibility(({ visible }) => {
       for (const repository of visible ? repositories() : []) {
@@ -163,7 +168,7 @@ async function activate(context) {
     }),
   );
   await discover();
-  return { repositories, tree, view };
+  return { repositories, tree, view, page };
 }
 
 /** @param {vscode.WorkspaceFolder} folder */

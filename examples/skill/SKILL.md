@@ -16,7 +16,11 @@ weaken the repository's own cluster and branch rules here.
   `expctl/templates/request.toml` with `expctl new <id>` (or copy an earlier
   request onto the current `HEAD` with `expctl new <id> --from <earlier-id>`),
   pin a full Git commit, and run `expctl validate <id>`. State the scientific question and decision rule
-  before the run. Never reuse an ID for changed settings. If the code changes
+  before the run. Never reuse an ID for changed settings. Change single settings
+  with `--set`, as in `expctl new <id> --from <earlier-id> --set env.SEED=1`, or
+  with `expctl set <id> env.SEED=1` before the request is submitted; copying a
+  request also copies its question and decision rule, so check that both still
+  fit. If the code changes
   before the request is submitted, commit it and run `expctl pin <id>`
   instead of editing `code.commit` by hand.
 - To handle related requests together, give `pin`, `validate`, `submit`,

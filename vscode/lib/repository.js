@@ -2,6 +2,7 @@
 
 const vscode = require('vscode');
 const { CommandError, expctl, expctlJson, git } = require('./cli');
+const { changedPaths, entriesOf } = require('./records');
 
 /**
  * The part of the built-in Git extension's API that is used here.
@@ -10,10 +11,20 @@ const { CommandError, expctl, expctlJson, git } = require('./cli');
  * @property {{ HEAD?: { name?: string, commit?: string, ahead?: number, behind?: number }, onDidChange: vscode.Event<void> }} state
  * @property {() => Promise<void>} fetch
  * @property {() => Promise<void>} pull
- * @property {() => Promise<void>} push
+ * @property {(remote?: string, branch?: string, setUpstream?: boolean) => Promise<void>} push
+ *
+ * What the remote lacks: files that are not committed, files in commits that
+ * are not pushed, and the commits among those that change anything else.
+ * @typedef {object} Outbox
+ * @property {import('./records').Entry[]} changed
+ * @property {import('./records').Entry[]} committed
+ * @property {string[]} others abbreviated hash and subject
  *
  * @typedef {'loading' | 'ready' | 'missing' | 'failed'} State
  */
+
+/** @type {Outbox} */
+const NOTHING = { changed: [], committed: [], others: [] };
 
 /** Files change in bursts, for example while results are pulled. */
 const SETTLE = 800;
@@ -30,6 +41,8 @@ class Repository {
     this.error = '';
     /** @type {import('./model').Overview | undefined} */
     this.overview = undefined;
+    /** @type {Outbox} */
+    this.outbox = NOTHING;
     /** @type {Promise<import('./model').Experiment[]> | undefined} */
     this.finished = undefined;
     this.refreshedAt = 0;
@@ -106,6 +119,7 @@ class Repository {
   async load() {
     const before = this.overview;
     const root = this.root;
+    const outbox = this.loadOutbox().catch(() => NOTHING);
     try {
       this.overview = await expctlJson([], this.path, this.log);
       this.state = 'ready';
@@ -116,12 +130,63 @@ class Repository {
       this.error = error instanceof Error ? error.message : String(error);
       this.log.error(this.error);
     }
+    this.outbox = await outbox;
     this.finished = undefined;
     this.refreshedAt = Date.now();
     if (this.root !== root) {
       this.watch(this.root);
     }
     this.changed.fire({ before });
+  }
+
+  /** @returns {Promise<Outbox>} */
+  async loadOutbox() {
+    const folders = [`${this.root}/requests`, `${this.root}/results`];
+    const [status, committed, others] = await Promise.all([
+      this.git('status', '--porcelain', '-z', '--untracked-files=all', '--no-renames', '--', ...folders),
+      // Without an upstream there is no telling what the remote lacks.
+      this.git('diff', '--name-only', '-z', '--no-renames', '@{upstream}...HEAD', '--', ...folders).catch(() => ''),
+      this.git(
+        'log',
+        '--format=%h %s',
+        '@{upstream}..HEAD',
+        '--',
+        '.',
+        ...folders.map((folder) => `:(exclude)${folder}`),
+      ).catch(() => ''),
+    ]);
+    const changed = changedPaths(status);
+    return {
+      changed: entriesOf(changed, this.root),
+      committed: entriesOf(
+        committed.split('\0').filter((path) => path && !changed.includes(path)),
+        this.root,
+      ),
+      others: others.split('\n').filter(Boolean),
+    };
+  }
+
+  /** @param {string} id */
+  async hasRequest(id) {
+    try {
+      await vscode.workspace.fs.stat(this.requestUri(id));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** What the overview or, for finished experiments, the list knows. @param {string} id */
+  async experiment(id) {
+    return (
+      this.overview?.experiments.find((row) => row.id === id) ??
+      (await this.loadFinished()).find((row) => row.id === id)
+    );
+  }
+
+  /** The request as it is, even when it is not valid. @param {string} id */
+  request(id) {
+    return this.json('show', id, '--no-validate');
   }
 
   /** Reviewed and closed experiments, newest first. Loaded when first shown. */

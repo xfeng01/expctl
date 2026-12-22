@@ -2,55 +2,26 @@
 
 const vscode = require('vscode');
 const model = require('./model');
+const { summary } = require('./records');
 
 const { t } = vscode.l10n;
 
 /**
  * @typedef {import('./repository').Repository} Repository
  * @typedef {import('./model').Experiment} Experiment
+ * @typedef {'yours' | 'progress' | 'finished'} Group
  *
  * @typedef {{ kind: 'repository', repository: Repository }} RepositoryNode
- * @typedef {{ kind: 'upstream', repository: Repository }} UpstreamNode
- * @typedef {{ kind: 'group', repository: Repository, stage: string, count: number }} GroupNode
+ * @typedef {{ kind: 'outbox' | 'upstream', repository: Repository }} ActionNode a row that does something
+ * @typedef {{ kind: 'batch', repository: Repository, stage: 'submit' | 'collect', rows: Experiment[] }} BatchNode the same for several experiments
+ * @typedef {{ kind: 'group', repository: Repository, group: Group, rows: Experiment[], count: number }} GroupNode
  * @typedef {{ kind: 'experiment', repository: Repository, row: Experiment, name: string }} ExperimentNode
- * @typedef {{ kind: 'logs', repository: Repository, files: vscode.Uri[] }} LogsNode
- * @typedef {{ kind: 'file', repository: Repository, uri: vscode.Uri }} FileNode
- * @typedef {RepositoryNode | UpstreamNode | GroupNode | ExperimentNode | LogsNode | FileNode} Node
+ * @typedef {{ kind: 'more', repository: Repository, group: Group, count: number }} MoreNode
+ * @typedef {RepositoryNode | ActionNode | BatchNode | GroupNode | ExperimentNode | MoreNode} Node
  */
 
-/** More logs than this get a folder of their own. */
-const LOGS_INLINE = 3;
-
-/** Longer groups start collapsed, so that they do not bury the ones below. */
-const LONG_GROUP = 20;
-
-/** @param {string} stage */
-function stageLabel(stage) {
-  switch (stage) {
-    case 'share':
-      return t('To Push');
-    case 'pull':
-      return t('News on the Remote');
-    case 'submit':
-      return t('Ready to Submit');
-    case 'running':
-      return t('Queued or Running');
-    case 'collect':
-      return t('Finished, Not Collected');
-    case 'waiting':
-      return t('Waiting to Be Submitted');
-    case 'elsewhere':
-      return t('Submitted');
-    case 'report':
-      return t('Results to Read');
-    case 'attention':
-      return t('Needs Attention');
-    case 'finished':
-      return t('Done');
-    default:
-      return stage;
-  }
-}
+/** More rows than this are shown on request, so that they do not bury the next group. */
+const ROWS = 12;
 
 /** @param {Experiment} row */
 function experimentIcon(row) {
@@ -61,7 +32,9 @@ function experimentIcon(row) {
     case 'share':
       return icon('cloud-upload', 'charts.yellow');
     case 'pull':
-      return icon('cloud-download', 'charts.blue');
+      return row.job_id && !row.collected_at
+        ? icon('server-process', 'charts.blue')
+        : icon('cloud-download', 'charts.blue');
     case 'submit':
       return icon('play-circle', 'charts.blue');
     case 'running':
@@ -92,49 +65,13 @@ function experimentIcon(row) {
   }
 }
 
-/** @param {vscode.Uri} uri */
-async function exists(uri) {
-  try {
-    await vscode.workspace.fs.stat(uri);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/** @param {vscode.Uri} directory */
-async function filesIn(directory) {
-  try {
-    const entries = await vscode.workspace.fs.readDirectory(directory);
-    return entries
-      .filter(([, type]) => type & vscode.FileType.File)
-      .map(([name]) => vscode.Uri.joinPath(directory, name))
-      .sort((a, b) => a.path.localeCompare(b.path, undefined, { numeric: true }));
-  } catch {
-    return [];
-  }
-}
-
-/**
- * What to show for an experiment when it is selected: its conclusion if there
- * is one, else what was measured, else what was asked.
- * @param {Repository} repository @param {string} id
- */
-async function mainFile(repository, id) {
-  for (const name of ['report.md', 'metrics.json']) {
-    const uri = repository.uri('results', id, name);
-    if (await exists(uri)) {
-      return uri;
-    }
-  }
-  return repository.requestUri(id);
-}
-
 /** @implements {vscode.TreeDataProvider<Node>} */
 class ExperimentTree {
   constructor() {
     /** @type {Repository[]} */
     this.repositories = [];
+    /** Groups that show all of their rows. @type {Set<string>} */
+    this.unfolded = new Set();
     /** @type {vscode.EventEmitter<void>} */
     this.changed = new vscode.EventEmitter();
     this.onDidChangeTreeData = this.changed.event;
@@ -142,6 +79,12 @@ class ExperimentTree {
 
   render() {
     this.changed.fire();
+  }
+
+  /** @param {MoreNode} node */
+  showAll({ repository, group }) {
+    this.unfolded.add(`${repository.path}#${group}`);
+    this.render();
   }
 
   /** @param {Node} [node] @returns {Promise<Node[]>} */
@@ -156,10 +99,6 @@ class ExperimentTree {
         return this.repositoryChildren(node.repository);
       case 'group':
         return this.groupChildren(node);
-      case 'experiment':
-        return this.experimentChildren(node);
-      case 'logs':
-        return node.files.map((uri) => ({ kind: 'file', repository: node.repository, uri }));
       default:
         return [];
     }
@@ -171,50 +110,50 @@ class ExperimentTree {
     if (!overview) {
       return [];
     }
+    const { experiments } = overview;
+    const { changed, committed } = repository.outbox;
+    const finished = overview.reviewed + (overview.closed ?? 0) + (overview.collected ?? 0);
     /** @type {Node[]} */
     const nodes = [];
+    if (changed.length || committed.length) {
+      nodes.push({ kind: 'outbox', repository });
+    }
     if (overview.behind) {
       nodes.push({ kind: 'upstream', repository });
     }
-    for (const [stage, rows] of model.groupByStage(overview.experiments)) {
-      nodes.push({ kind: 'group', repository, stage, count: rows.length });
+    for (const stage of /** @type {const} */ (['submit', 'collect'])) {
+      const rows = experiments.filter((row) => row.stage === stage);
+      if (rows.length > 1) {
+        nodes.push({ kind: 'batch', repository, stage, rows });
+      }
     }
-    const finished = overview.reviewed + (overview.closed ?? 0) + (overview.collected ?? 0);
+    for (const [group, rows] of Object.entries(model.groupExperiments(experiments))) {
+      if (rows.length) {
+        nodes.push({ kind: 'group', repository, group: /** @type {Group} */ (group), rows, count: rows.length });
+      }
+    }
     if (finished) {
-      nodes.push({ kind: 'group', repository, stage: 'finished', count: finished });
+      nodes.push({ kind: 'group', repository, group: 'finished', rows: [], count: finished });
     }
     return nodes;
   }
 
   /** @param {GroupNode} node @returns {Promise<Node[]>} */
-  async groupChildren({ repository, stage }) {
-    const rows =
-      stage === 'finished'
-        ? await repository.loadFinished()
-        : (repository.overview?.experiments ?? []).filter((row) => row.stage === stage);
+  async groupChildren({ repository, group, rows: known }) {
+    const rows = group === 'finished' ? await repository.loadFinished() : known;
     const names = model.displayNames(rows.map((row) => row.id));
-    return rows.map((row) => ({
+    /** @type {Node[]} */
+    const nodes = rows.map((row) => ({
       kind: 'experiment',
       repository,
       row,
       name: names.get(row.id) ?? row.id,
     }));
-  }
-
-  /** @param {ExperimentNode} node @returns {Promise<Node[]>} */
-  async experimentChildren({ repository, row }) {
-    const results = repository.uri('results', row.id);
-    const files = await filesIn(results);
-    const logs = await filesIn(vscode.Uri.joinPath(results, 'logs'));
-    /** @param {vscode.Uri} uri @returns {Node} */
-    const file = (uri) => ({ kind: 'file', repository, uri });
-    return [
-      file(repository.requestUri(row.id)),
-      ...files.map(file),
-      ...(logs.length > LOGS_INLINE
-        ? [/** @type {Node} */ ({ kind: 'logs', repository, files: logs })]
-        : logs.map(file)),
-    ];
+    // One more row would take as much space as saying that there is one.
+    if (group === 'finished' || rows.length <= ROWS + 1 || this.unfolded.has(`${repository.path}#${group}`)) {
+      return nodes;
+    }
+    return [...nodes.slice(0, ROWS), { kind: 'more', repository, group, count: rows.length - ROWS }];
   }
 
   /** @param {Node} node */
@@ -229,42 +168,55 @@ class ExperimentTree {
         item.tooltip = node.repository.error || node.repository.path;
         return item;
       }
+      case 'outbox': {
+        const { changed, committed } = node.repository.outbox;
+        const item = new vscode.TreeItem(
+          t('Push {0}', summary([...changed, ...committed], t)),
+        );
+        item.iconPath = new vscode.ThemeIcon('cloud-upload', new vscode.ThemeColor('charts.yellow'));
+        item.tooltip = [...changed, ...committed].map(({ path }) => path).join('\n');
+        item.command = { command: 'expctl.share', title: '', arguments: [node] };
+        return item;
+      }
       case 'upstream': {
         const { upstream, behind = 0 } = node.repository.overview ?? {};
         const item = new vscode.TreeItem(
-          behind === 1
-            ? t('{0} has 1 new commit', upstream ?? '')
-            : t('{0} has {1} new commits', upstream ?? '', behind),
+          behind === 1 ? t('Pull 1 new commit') : t('Pull {0} new commits', behind),
         );
-        item.contextValue = 'upstream';
-        item.iconPath = new vscode.ThemeIcon('repo-pull', new vscode.ThemeColor('charts.blue'));
-        item.tooltip = t('Pull to see what arrived.');
+        item.iconPath = new vscode.ThemeIcon('cloud-download', new vscode.ThemeColor('charts.blue'));
+        item.tooltip = upstream ?? '';
         item.command = { command: 'expctl.pull', title: '', arguments: [node] };
         return item;
       }
-      case 'group': {
+      case 'batch': {
+        const { stage, rows } = node;
+        const submit = stage === 'submit';
         const item = new vscode.TreeItem(
-          stageLabel(node.stage),
-          node.stage === 'finished' || node.count > LONG_GROUP ? Collapsed : Expanded,
+          submit
+            ? t('Submit {0} requests', rows.length)
+            : t('Collect the results of {0} jobs', rows.length),
         );
-        item.id = `${node.repository.path}#${node.stage}`;
-        item.contextValue = `group.${node.stage}`;
-        item.description = String(node.count);
+        item.iconPath = new vscode.ThemeIcon(submit ? 'play' : 'inbox', new vscode.ThemeColor('charts.blue'));
+        item.tooltip = rows.map((row) => row.id).join('\n');
+        item.command = { command: `expctl.${stage}`, title: '', arguments: [node] };
+        return item;
+      }
+      case 'group': {
+        const { repository, group, rows, count } = node;
+        const label =
+          group === 'yours' ? t('Your Turn') : group === 'progress' ? t('In Progress') : t('Done');
+        const item = new vscode.TreeItem(label, group === 'finished' ? Collapsed : Expanded);
+        item.id = `${repository.path}#${group}`;
+        item.contextValue = rows.some((row) => row.stage === 'waiting') ? 'group.waiting' : 'group';
+        item.description = String(count);
         return item;
       }
       case 'experiment':
         return this.experimentItem(node);
-      case 'logs': {
-        const item = new vscode.TreeItem('logs', Collapsed);
-        item.iconPath = vscode.ThemeIcon.Folder;
-        item.description = String(node.files.length);
-        return item;
-      }
-      case 'file': {
-        const item = new vscode.TreeItem(node.uri);
-        item.iconPath = vscode.ThemeIcon.File;
-        item.contextValue = 'file';
-        item.command = { command: 'vscode.open', title: '', arguments: [node.uri] };
+      case 'more': {
+        const item = new vscode.TreeItem(t('Show {0} more', node.count));
+        item.iconPath = new vscode.ThemeIcon('ellipsis');
+        item.command = { command: 'expctl.showAll', title: '', arguments: [node] };
         return item;
       }
     }
@@ -273,14 +225,11 @@ class ExperimentTree {
   /** @param {ExperimentNode} node */
   experimentItem(node) {
     const { row, repository } = node;
-    const item = new vscode.TreeItem(node.name, vscode.TreeItemCollapsibleState.Collapsed);
-    item.id = `${repository.path}#${row.stage}#${row.id}`;
-    item.contextValue = `experiment.${row.stage}`;
+    const item = new vscode.TreeItem(node.name);
+    item.id = `${repository.path}#${row.id}`;
+    item.contextValue = `experiment.${model.kindOf(row)}`;
     item.description = model.describe(row, Date.now(), t);
     item.iconPath = experimentIcon(row);
-    item.accessibilityInformation = {
-      label: `${node.name}, ${stageLabel(row.stage)}, ${item.description}`,
-    };
     item.command = { command: 'expctl.open', title: '', arguments: [node] };
     return item;
   }
@@ -298,23 +247,25 @@ class ExperimentTree {
     /** @param {string} heading @param {unknown} text */
     const section = (heading, text) => {
       if (typeof text === 'string' && text) {
-        tooltip.appendMarkdown(`\n\n**${heading}**  \n${model.escapeMarkdown(text)}`);
+        const short = text.length > 400 ? `${text.slice(0, 400)}…` : text;
+        tooltip.appendMarkdown(`\n\n**${heading}**  \n${model.escapeMarkdown(short)}`);
       }
     };
     tooltip.appendMarkdown(
-      `**${model.escapeMarkdown(row.title)}**\n\n${row.id} · ${model.escapeMarkdown(row.status)}`,
+      `**${model.escapeMarkdown(row.title)}**\n\n${row.id} · ${model.escapeMarkdown(
+        model.statusOf(row, Date.now(), t),
+      )}`,
     );
-    section(t('Next'), row.next);
     try {
-      const request = await repository.json('show', row.id, '--json');
+      const request = await repository.request(row.id);
       section(t('Question'), request.question);
       section(t('Decision Rule'), request.decision_rule);
     } catch {
-      // An unreadable request already says so in its status and title.
+      // An unreadable request already says so in its title.
     }
     item.tooltip = tooltip;
     return item;
   }
 }
 
-module.exports = { ExperimentTree, mainFile, stageLabel };
+module.exports = { ExperimentTree };

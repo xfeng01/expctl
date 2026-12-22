@@ -17,6 +17,29 @@ class CommandError extends Error {
 }
 
 /**
+ * The Git extension hides what Git said behind "Failed to execute git".
+ * @param {any} error
+ */
+function describeError(error) {
+  if (error?.gitErrorCode === 'PushRejected') {
+    return vscode.l10n.t('The remote has commits that this branch lacks. Pull, then push again.');
+  }
+  return String(error?.stderr || error?.message || error).trim();
+}
+
+/** What was wrong with each of several requests, which expctl prints as JSON. @param {string} stdout */
+function batchErrors(stdout) {
+  try {
+    const { failed, invalid } = JSON.parse(stdout);
+    return (failed ?? invalid)
+      .map((/** @type {{ experiment_id: string, error: string }} */ item) => `${item.experiment_id}: ${item.error}`)
+      .join('\n');
+  } catch {
+    return '';
+  }
+}
+
+/**
  * @param {string} command
  * @param {string[]} args
  * @param {string} cwd
@@ -51,7 +74,7 @@ function run(command, args, cwd, log) {
         }
         // expctl puts the reason after notes such as `expctl: a -> 20260101-a`.
         const reason = /^error: ([\s\S]*)/m.exec(stderr)?.[1] ?? stderr;
-        reject(new CommandError(reason.trim() || error.message));
+        reject(new CommandError(batchErrors(stdout) || reason.trim() || error.message));
       },
     );
   });
@@ -76,12 +99,22 @@ function configuredPath() {
 async function expctl(args, cwd, log) {
   const command = configuredPath();
   try {
-    return await run(command, args, cwd, log);
-  } catch (error) {
-    if (!(error instanceof CommandError && error.missing) || command !== 'expctl') {
-      throw error;
+    try {
+      return await run(command, args, cwd, log);
+    } catch (error) {
+      if (!(error instanceof CommandError && error.missing) || command !== 'expctl') {
+        throw error;
+      }
+      return await run(fallbackPath(), args, cwd, log);
     }
-    return run(fallbackPath(), args, cwd, log);
+  } catch (error) {
+    // What an expctl says that is older than this extension.
+    if (error instanceof CommandError && /unrecognized arguments|invalid choice/.test(error.message)) {
+      throw new CommandError(
+        vscode.l10n.t('This needs a newer expctl. To upgrade it, run: {0}', 'uv tool upgrade expctl'),
+      );
+    }
+    throw error;
   }
 }
 
@@ -105,7 +138,7 @@ async function expctlJson(args, cwd, log) {
  * @param {vscode.LogOutputChannel} log
  */
 async function git(args, cwd, log) {
-  return (await run('git', args, cwd, log)).stdout.trim();
+  return (await run('git', args, cwd, log)).stdout.trimEnd();
 }
 
-module.exports = { CommandError, configuredPath, expctl, expctlJson, git };
+module.exports = { CommandError, configuredPath, describeError, expctl, expctlJson, git };

@@ -93,7 +93,16 @@ expctl doctor --backend slurm
 
    新请求沿用原请求的问题、判定规则、后端、环境变量、输出和备注，只替换 ID、branch、commit（当前 `HEAD`）和 worktree 名称，并去掉 `rerun_of`/`rerun_reason`。代码不变的重跑仍用 `rerun`。
 
-   若工作树存在未提交改动，`new` 默认拒绝创建，因为这些内容不属于固定的 `HEAD`。应先提交或暂存；只有明确接受该风险时才使用 `--allow-dirty`。
+   只改几项设置时，不用打开文件：
+
+   ```bash
+   expctl new lr-high --from lr-sweep --title "提高学习率" --set env.LR=3e-3
+   expctl set lr-high env.SEED=1 metrics='loss accuracy' --unset env.WARMUP
+   ```
+
+   `new --set` 在创建时修改，`set` 修改还没有提交作业的请求，并列出每一项的旧值和新值。字段名和文件里一致，省去后端的表名：`title`、`question`、`decision_rule`、`script`、`env.NAME`、`log_glob`、`metrics`、`notes.NAME`，SLURM 还有 `max_concurrent_nodes`，local 还有 `args` 和 `gpus`。列表可以写成 TOML 数组，也可以像 shell 参数那样用空格分开。文件里的注释、顺序和换行都保持原样。
+
+   若工作树存在未提交改动，`new` 默认拒绝创建，因为这些内容不属于固定的 `HEAD`；请求和结果文件除外，作业不会从固定的提交里读它们。应先提交或暂存；只有明确接受该风险时才使用 `--allow-dirty`。
 
    提交作业之前又改了代码时，先提交代码，再把请求重新固定到当前 `HEAD`：
 
@@ -101,7 +110,7 @@ expctl doctor --backend slurm
    expctl pin 'lr-*'
    ```
 
-   `pin` 只改 `code.commit` 和 `code.branch`，文件其余内容一个字节都不动；已有回执的请求不会被修改。工作树里除请求文件以外还有未提交改动时会拒绝，`--allow-dirty` 可以跳过。
+   `pin` 只改 `code.commit` 和 `code.branch`，文件其余内容一个字节都不动；已有回执的请求不会被修改。工作树里除请求和结果文件以外还有未提交改动时会拒绝，`--allow-dirty` 可以跳过。
 
 3. 编辑生成的请求，填写实验问题、判定规则、输出和指标，并且只保留 `[slurm]` 或 `[local]` 其中一种后端，然后验证：
 
@@ -210,7 +219,7 @@ Every command, by workflow stage: expctl --help
 | 阶段 | 含义 |
 | --- | --- |
 | `share` | 请求还没提交到 Git 或还没推送，别人看不到；本机又跑不了它 |
-| `pull` | 上游分支已有更新的回执，先 `git pull` |
+| `pull` | 上游分支已有更新的回执或结果，先 `git pull` |
 | `submit` | 可以在本机提交 |
 | `running` | 排队或运行中 |
 | `collect` | 已结束，待收集 |
@@ -221,7 +230,7 @@ Every command, by workflow stage: expctl --help
 
 `[slurm]` 请求要在有 `sbatch` 的机器上提交，`[local]` 请求可以在任意 Linux 主机上提交。别人能看到什么，是按最近一次 `git fetch` 的结果判断的，`expctl` 不会为此联网；上游分支有本机没拉的提交时会另外提示。命令里用短名指代请求，只有和其他请求重名时才写完整 ID；同一阶段有多个请求时，还会给出 `expctl submit --all` 或 `expctl collect --all`。输出到管道或文件时是 JSON，每行带 `stage` 和 `next` 字段。`expctl --help` 按工作流阶段分组列出全部命令。
 
-也可以在 VS Code 侧边栏里看同样的内容：[VS Code 插件](../vscode/README.md)会按阶段列出实验，在作业被提交或结果到达时通知你，并能一键提交并推送请求。
+也可以在 VS Code 里完成这些事：[VS Code 插件](../vscode/README.md)列出你或 AI 写好的请求，过目后点一下就推送，并复制要发给对方的命令；对方把结果推回来时会通知你，点“查看”就能看到指标，结论也直接在页面上写。
 
 在执行主机上的项目仓库中运行：
 
@@ -314,7 +323,7 @@ expctl collect --all [--worktree-root <dir>]
 expctl report <id>
 ```
 
-`report` 从请求、回执和 `metrics.json` 生成 `<root>/results/<id>/report.md`：后端、标题、commit、作业身份与提交人、执行终态、日志清单、原文的 `question` 和 `decision_rule`、指标表和缺失指标，末尾留出 `Observations` 和 `Conclusion` 供人工填写。已有文件不会被覆盖。报告存在后，`list` 和 `status` 将请求显示为 `reviewed`。
+`report` 从请求、回执和 `metrics.json` 生成 `<root>/results/<id>/report.md`：后端、标题、commit、作业身份与提交人、执行终态、日志清单、原文的 `question` 和 `decision_rule`、指标表和缺失指标，末尾留出 `Observations` 和 `Conclusion` 供人工填写；用 `--conclusion <结论>` 则直接写入结论，不留空节。已有文件不会被覆盖。报告存在后，`list` 和 `status` 将请求显示为 `reviewed`。
 
 结果收集后可清理 detached worktree：
 
@@ -432,12 +441,14 @@ SLURM 节点预算按以下方式计算：`RUNNING`、`COMPLETING`、`CONFIGURIN
 | `expctl` | 列出所有还没有结束的实验及各自的下一步命令；重定向时输出 JSON |
 | `expctl init` | 补齐配置和 `paths.root` 指定的目录结构 |
 | `expctl doctor [--backend local\|slurm] [--cluster] [--json]` | 检查仓库和两个后端；选择 `--backend` 后对应检查计入退出码，`--cluster` 是 SLURM 别名 |
-| `expctl new <id> [--from <id>] [--title <text>] [--allow-dirty] [--json]` | 从模板（或用 `--from` 从已有请求）创建请求并固定当前 `HEAD`；只写短名时自动加当天日期；默认拒绝未提交改动 |
+| `expctl new <id> [--from <id>] [--title <text>] [--set <name>=<value>]... [--unset <name>]... [--allow-dirty] [--json]` | 从模板（或用 `--from` 从已有请求）创建请求并固定当前 `HEAD`；`--set`/`--unset` 修改单项设置；只写短名时自动加当天日期；默认拒绝未提交改动 |
+| `expctl set <id> <name>=<value>... [--unset <name>]... [--json]` | 修改还没有提交作业的请求的单项设置，例如 `env.LR=3e-3` |
 | `expctl list [--table\|--tsv\|--json] [-l\|--long] [--status <states>] [--sort newest\|oldest] [--limit <n>\|--all] [--no-color]` | 列出请求及实时状态；默认数量可由 `display.list_limit` 配置，`--all` 显示全部；`--long` 增加后端、作业号、提交时间和执行主机列 |
 | `expctl pin <id>... [--allow-dirty] [--json]` | 把还没有提交的请求重新固定到当前 `HEAD` |
 | `expctl validate <id>... [--json]` | 验证请求、固定提交和作业脚本策略 |
 | `expctl validate --all [--json]` | 校验全部请求并列出无效项；有无效请求时退出码非零，适合 CI |
-| `expctl show <id> [--json]` | 终端下显示请求摘要（问题、判定规则、代码、后端、输出、已记录状态和下一步）；重定向或 `--json` 时输出 JSON |
+| `expctl show <id> [--json]` | 终端下显示请求摘要（问题、判定规则、代码、后端、输出、已记录状态和下一步）；重定向或 `--json` 时输出 JSON；`--no-validate` 也能输出还不合格的请求 |
+| `expctl show --template` | 以 JSON 输出新请求的模板 |
 | `expctl submit <id>... [--no-push] [--json]` | 准备 worktree，并通过请求声明的后端启动作业 |
 | `expctl submit <id> --backend local\|slurm` | 覆盖请求声明的后端；`--backend local` 在本机运行 `[slurm]` 请求的脚本 |
 | `expctl submit <id> --dry-run` | 验证并预览提交，不创建资源或启动作业 |
@@ -452,7 +463,7 @@ SLURM 节点预算按以下方式计算：`RUNNING`、`COMPLETING`、`CONFIGURIN
 | `expctl close <id>... --reason <text> [--json]` | 了结不会再继续的实验并记录原因 |
 | `expctl close <id>... --undo [--json]` | 重新打开已了结的实验 |
 | `expctl clean <id> [--dry-run] [--worktree-root <dir>] [--json]` | 结果收集后验证并删除 detached worktree，不删除结果证据 |
-| `expctl report <id> [--json]` | 从请求、回执和指标生成 `results/<id>/report.md` 骨架；已存在时拒绝覆盖 |
+| `expctl report <id> [--conclusion <text>] [--json]` | 从请求、回执和指标生成 `results/<id>/report.md` 骨架，或用 `--conclusion` 直接写入结论；已存在时拒绝覆盖 |
 | `expctl rerun <id> [--as <new-id>] [--reason <text>] [--json]` | 把已提交的请求复制为新 ID（默认 `<id>-r2`、`-r3`……），写入 `rerun_of`，供再次提交；commit 和 worktree 不变 |
 
 所有指向已有请求的 `<id>` 都可以简写：写日期之后的短名（如 `20260829-cross-probe` 写成 `cross-probe`），或写 ID 中任意一段只匹配一个请求的片段；`@` 表示按 `list` 顺序最新的请求。匹配到多个请求时会报错并列出候选；展开结果会打印到 stderr，例如 `expctl: cross-probe -> 20260829-cross-probe`。PowerShell 中需写成 `'@'`。

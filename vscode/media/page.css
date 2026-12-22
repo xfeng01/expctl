@@ -1,0 +1,518 @@
+/* Shared by the page of an experiment and the form for a request. */
+
+body {
+  --line: var(--vscode-widget-border, var(--vscode-editorIndentGuide-background1));
+  max-width: 760px;
+  margin: 0 auto;
+  padding: 16px 28px 56px;
+  line-height: 1.55;
+}
+
+h1 {
+  margin: 0;
+  font-size: 1.5em;
+  font-weight: 600;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+h2 {
+  margin: 0 0 6px;
+  font-size: 1em;
+  font-weight: 600;
+}
+
+section {
+  margin: 24px 0 0;
+}
+
+p {
+  margin: 6px 0;
+}
+
+summary {
+  cursor: pointer;
+}
+
+/* What is looked up now and then, below everything else. */
+body > details {
+  margin: 24px 0 0;
+  padding: 12px 0 0;
+  border-top: 1px solid var(--line);
+}
+
+body > details + details {
+  margin-top: 12px;
+}
+
+body > details > summary {
+  font-weight: 600;
+}
+
+body > details[open] > summary {
+  margin-bottom: 10px;
+}
+
+/* A conclusion can take more lines than other texts. */
+#conclusion {
+  max-height: 24em;
+}
+
+body > details > section:first-of-type {
+  margin-top: 0;
+}
+
+code,
+.code {
+  font-family: var(--vscode-editor-font-family);
+  font-size: 0.95em;
+}
+
+/* As written, with line breaks, and wrapped. */
+.prose {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.clamp {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 6;
+}
+
+.facts,
+.hint,
+small {
+  color: var(--vscode-descriptionForeground);
+}
+
+.good {
+  color: var(--vscode-charts-green);
+}
+
+.bad {
+  color: var(--vscode-charts-red);
+}
+
+/* Buttons */
+
+button,
+.menu > summary {
+  padding: 5px 14px;
+  border: 1px solid var(--vscode-button-border, transparent);
+  border-radius: 4px;
+  background: var(--vscode-button-secondaryBackground);
+  color: var(--vscode-button-secondaryForeground);
+  font: inherit;
+  cursor: pointer;
+}
+
+button:hover,
+.menu > summary:hover {
+  background: var(--vscode-button-secondaryHoverBackground);
+}
+
+button.primary {
+  background: var(--vscode-button-background);
+  color: var(--vscode-button-foreground);
+}
+
+button.primary:hover {
+  background: var(--vscode-button-hoverBackground);
+}
+
+button.link {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--vscode-textLink-foreground);
+}
+
+button.link:hover {
+  text-decoration: underline;
+}
+
+button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+button:focus-visible,
+summary:focus-visible,
+a:focus-visible,
+input:focus,
+textarea:focus {
+  outline: 1px solid var(--vscode-focusBorder);
+  outline-offset: 1px;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 12px 0 0;
+}
+
+.actions .link {
+  margin-left: 6px;
+}
+
+.menu {
+  position: relative;
+}
+
+.menu > summary {
+  list-style: none;
+}
+
+.menu > summary::after {
+  margin-left: 6px;
+  content: '▾';
+}
+
+.menu > div {
+  position: absolute;
+  z-index: 1;
+  top: calc(100% + 4px);
+  left: 0;
+  min-width: 100%;
+  padding: 4px;
+  border: 1px solid var(--vscode-menu-border, var(--line));
+  border-radius: 6px;
+  background: var(--vscode-menu-background);
+  box-shadow: 0 2px 8px var(--vscode-widget-shadow);
+}
+
+.menu > div button {
+  display: block;
+  width: 100%;
+  padding: 4px 12px;
+  border: 0;
+  background: none;
+  color: var(--vscode-menu-foreground);
+  text-align: left;
+  white-space: nowrap;
+}
+
+.menu > div button:hover,
+.menu > div button:focus-visible {
+  background: var(--vscode-menu-selectionBackground);
+  color: var(--vscode-menu-selectionForeground);
+}
+
+/* The experiment */
+
+.facts {
+  margin: 4px 0 0;
+  overflow-wrap: anywhere;
+}
+
+.steps {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 4px;
+  margin: 18px 0 14px;
+  padding: 0;
+  list-style: none;
+}
+
+.steps li {
+  padding: 4px 0 0;
+  border-top: 3px solid var(--line);
+  color: var(--vscode-descriptionForeground);
+  font-size: 0.9em;
+}
+
+.steps li.done {
+  border-color: var(--vscode-charts-green);
+}
+
+.steps li.current {
+  border-color: var(--vscode-charts-blue);
+  color: var(--vscode-foreground);
+  font-weight: 600;
+}
+
+/* Tables */
+
+.scroll {
+  overflow-x: auto;
+}
+
+table {
+  border-collapse: collapse;
+}
+
+th,
+td {
+  padding: 4px 20px 4px 0;
+  text-align: left;
+  vertical-align: top;
+}
+
+.scroll td,
+.scroll thead th {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.scroll tbody tr {
+  border-top: 1px solid var(--line);
+}
+
+.scroll th {
+  font-weight: normal;
+}
+
+.scroll thead th {
+  max-width: 200px;
+  color: var(--vscode-descriptionForeground);
+  font-size: 0.9em;
+  overflow-wrap: anywhere;
+}
+
+.more {
+  margin: 8px 0;
+}
+
+dl {
+  display: grid;
+  grid-template-columns: minmax(110px, max-content) 1fr;
+  gap: 6px 20px;
+  margin: 0;
+}
+
+dt {
+  color: var(--vscode-descriptionForeground);
+}
+
+dd {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.env th {
+  font-family: var(--vscode-editor-font-family);
+  font-weight: normal;
+}
+
+.env td {
+  font-family: var(--vscode-editor-font-family);
+  overflow-wrap: anywhere;
+}
+
+.files {
+  margin: 14px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.report {
+  overflow-wrap: anywhere;
+}
+
+.report img {
+  max-width: 100%;
+}
+
+.report table {
+  display: block;
+  margin: 12px 0;
+  overflow-x: auto;
+}
+
+.report pre {
+  overflow-x: auto;
+}
+
+/* The form */
+
+form {
+  margin-bottom: -56px;
+}
+
+.base {
+  margin: 4px 0 18px;
+}
+
+label {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin: 14px 0 4px;
+  font-weight: 600;
+}
+
+label.check {
+  align-items: center;
+  margin: 4px 0;
+  font-weight: normal;
+}
+
+.state {
+  margin-left: auto;
+  color: var(--vscode-descriptionForeground);
+  font-size: 0.9em;
+  font-weight: normal;
+}
+
+.state .link {
+  margin-left: 10px;
+}
+
+input:not([type='checkbox']),
+textarea {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid var(--vscode-input-border, var(--vscode-widget-border, transparent));
+  border-radius: 4px;
+  background: var(--vscode-input-background);
+  color: var(--vscode-input-foreground);
+  font: inherit;
+}
+
+input.code,
+textarea.code {
+  font-family: var(--vscode-editor-font-family);
+  font-size: 0.95em;
+}
+
+/* As high as the text in it, up to a limit. */
+textarea {
+  display: block;
+  max-height: 10em;
+  resize: none;
+}
+
+::placeholder {
+  color: var(--vscode-input-placeholderForeground);
+}
+
+/* What differs from the request that the form started with. */
+.changed {
+  border-left: 3px solid var(--vscode-editorGutter-modifiedBackground, var(--vscode-charts-blue)) !important;
+}
+
+.name {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.name span {
+  color: var(--vscode-descriptionForeground);
+}
+
+fieldset {
+  margin: 14px 0 0;
+  padding: 0;
+  border: 0;
+}
+
+legend {
+  margin: 0 0 4px;
+  padding: 0;
+  font-weight: 600;
+}
+
+.variable {
+  display: grid;
+  grid-template-columns: minmax(120px, 230px) 1fr auto;
+  align-items: start;
+  gap: 4px 8px;
+  margin-bottom: 4px;
+}
+
+.variable .state {
+  grid-column: 2;
+  margin: 0 0 4px;
+}
+
+.variable .state:empty {
+  display: none;
+}
+
+.variable input[readonly] {
+  border-color: transparent;
+  background: none;
+  color: var(--vscode-foreground);
+}
+
+.variable > button {
+  padding: 5px 8px;
+  border-color: transparent;
+  background: none;
+  color: var(--vscode-descriptionForeground);
+}
+
+.variable > button:hover {
+  color: var(--vscode-foreground);
+}
+
+.settings {
+  margin: 20px 0 0;
+}
+
+.settings > summary {
+  font-weight: 600;
+}
+
+.settings > summary span {
+  margin-left: 8px;
+  color: var(--vscode-descriptionForeground);
+  font-weight: normal;
+  overflow-wrap: anywhere;
+}
+
+.settings[open] > summary span {
+  display: none;
+}
+
+.short {
+  max-width: 320px;
+}
+
+/* Always in reach, however long the question is. */
+footer {
+  position: sticky;
+  bottom: 0;
+  margin: 28px -28px 0;
+  padding: 10px 28px 14px;
+  border-top: 1px solid var(--line);
+  background: var(--vscode-editor-background);
+}
+
+footer p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+footer .line {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+footer .actions {
+  margin: 8px 0 0;
+}
+
+footer ul {
+  max-height: 120px;
+  margin: 4px 0;
+  overflow-y: auto;
+}
+
+#error {
+  color: var(--vscode-errorForeground);
+  white-space: pre-wrap;
+}
+
+#error:not(:empty) {
+  margin-top: 6px;
+}

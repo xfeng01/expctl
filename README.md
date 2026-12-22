@@ -120,6 +120,8 @@ why, and `expctl clean` removes a worktree once its results are collected.
 Requests that belong together can be handled together:
 
 ```bash
+expctl new lr-high --from lr-sweep --title "Higher LR" --set env.LR=3e-3
+expctl set lr-high env.SEED=1      # change a request before it is submitted
 expctl pin 'lr-*'                  # the code changed before the run: pin HEAD again
 expctl submit 'lr-*'
 expctl status 'lr-*' --watch       # one table, until every job has finished
@@ -147,8 +149,12 @@ expctl doctor [--backend slurm|local] [--cluster] [--json]
 
 # Create a request from the repository template and fill in Git metadata.
 # A bare short name such as lr-sweep is prefixed with today's date. --from
-# copies every setting of an existing request but pins the current HEAD.
-expctl new <id> [--from ID] [--title TEXT] [--allow-dirty] [--json]
+# copies every setting of an existing request but pins the current HEAD, and
+# --set and --unset change single settings, such as env.LR=3e-3.
+expctl new <id> [--from ID] [--title TEXT] [--set NAME=VALUE]... [--unset NAME]... [--allow-dirty] [--json]
+
+# Change settings of a request that was not submitted yet.
+expctl set <id> NAME=VALUE... [--unset NAME]... [--json]
 
 # Move requests that were not submitted yet to the current HEAD.
 expctl pin <id>... [--allow-dirty] [--json]
@@ -159,7 +165,10 @@ expctl list [--table | --tsv | --json] [-l | --long] [--status STATUS[,STATUS...
 # Describe one validated request. A terminal gets a summary of its question,
 # decision rule, code, backend, outputs, and recorded state with next steps;
 # redirected output or --json prints the request as JSON.
-expctl show <id> [--json]
+# --no-validate prints a request that is not valid yet, and --template prints
+# the template of new requests; both print JSON.
+expctl show <id> [--json | --no-validate]
+expctl show --template
 
 # Validate the request, pinned commit, script, and resource policy; a terminal
 # also gets a one-screen summary of what was pinned.
@@ -204,7 +213,8 @@ expctl close <id>... --undo [--json]
 expctl clean <id> [--dry-run] [--worktree-root DIR] [--json]
 
 # Scaffold results/<id>/report.md from the request, receipt, and metrics.
-expctl report <id> [--json]
+# With --conclusion, the report is finished in one command.
+expctl report <id> [--conclusion <text>] [--json]
 
 # Create a new request for the same pinned code. --as also accepts a bare
 # short name, which is prefixed with today's date.
@@ -249,7 +259,7 @@ open experiments by stage:
 | Stage | Meaning |
 | --- | --- |
 | `share` | the request is not committed or not pushed, and this machine cannot run it |
-| `pull` | the upstream branch already has a newer receipt: `git pull` |
+| `pull` | the upstream branch already has a newer receipt or the results: `git pull` |
 | `submit` | ready to be submitted here |
 | `running` | queued or running |
 | `collect` | finished, results not collected |
@@ -317,10 +327,17 @@ environment, and outputs, replaces only the ID, branch, commit, and worktree
 name, and drops any `rerun_of`. (`rerun` is for the same code; `new --from`
 pins the current `HEAD`.)
 
+`new --set` and `set` change settings without opening the file. Name them as in
+the file: `title`, `question`, `decision_rule`, `script`, `env.NAME`, `log_glob`,
+`metrics`, `notes.NAME`, and `max_concurrent_nodes` for SLURM or `args` and `gpus`
+for local execution. A list is a TOML array or words separated as in a shell:
+`metrics='loss accuracy'`. Comments, order, and line endings stay as they are, and
+a request that was submitted is never changed.
+
 `pin` is for requests whose code changed before they were submitted: it sets
 `code.commit` and `code.branch` to the current `HEAD` and leaves every other
 byte of the file alone. Like `new`, it refuses uncommitted changes unless
-`--allow-dirty` is given, except for changes to the request files themselves.
+`--allow-dirty` is given.
 A request with a receipt is never changed.
 
 `close` ends an experiment that will not go any further: one that was never
@@ -341,7 +358,8 @@ Commit `closed.json` like a receipt. Another machine knows that the experiment
 is closed only once it has the file and expctl 0.14.0 or newer.
 
 `new` refuses a dirty working tree because uncommitted changes are not part of
-the pinned `HEAD`; `--allow-dirty` is an explicit override. `validate` rejects
+the pinned `HEAD`; `--allow-dirty` is an explicit override. Requests and results do
+not count, because no job reads them from the pinned commit. `validate` rejects
 a request that still carries starter-template placeholder values (title,
 question, decision rule, script, log glob, metrics, requirements).
 `validate --all` checks every request file in one pass, with the same batched
@@ -617,13 +635,14 @@ it with SLURM manually.
 
 ## VS Code
 
-The [VS Code extension](vscode/README.md) shows the overview in the side bar,
-notifies you when a job was submitted or results arrived, and commits and pushes
-requests. It lives in `vscode/` and has its own version. To install it from a
-checkout, with Node.js:
+With the [VS Code extension](vscode/README.md), you check the requests that you or an
+agent wrote, push them with one click, and copy the commands for whoever runs them.
+When the results come back, it tells you and shows them on a page where you write the
+conclusion. It lives in `vscode/` and has its own version. To install it from
+a checkout, with Node.js:
 
 ```bash
-cd vscode && npm run package && code --install-extension expctl-0.1.0.vsix
+cd vscode && npm run package && code --install-extension expctl-0.2.0.vsix
 ```
 
 ## Further reading

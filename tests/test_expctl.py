@@ -415,6 +415,174 @@ def test_rerun_as_a_bare_short_name_gets_todays_date(tmp_path: Path) -> None:
     assert result["experiment_id"] == f"{today}-retry"
 
 
+def test_fields_change_without_touching_the_rest_of_a_request() -> None:
+    source = (
+        'title = "old"  # keep me\n'
+        'question = """\ntitle = \'decoy\' [x]\n[slurm]\n""""\n'
+        "\n"
+        "[ slurm ] # a header\n"
+        "script = 'a.sh'\n"
+        'env."LR" = "1" # dotted\n'
+        "\n"
+        "[outputs]\n"
+        "metrics = [ # first\n"
+        '  "a", # ]\n'
+        "  'b',\n"
+        "] # last\n"
+        'log_glob = "x"'
+    )
+
+    changed = core._with_fields(
+        source,
+        {
+            ("title",): 'say "hi" \\ 你好',
+            ("slurm", "env", "LR"): "2",
+            ("slurm", "max_concurrent_nodes"): 4,
+            ("outputs", "metrics"): ["c"],
+            ("outputs", "log_glob"): None,
+            ("notes", "why"): 'one\n"""two"""',
+        },
+        name="request.toml",
+    )
+
+    assert changed == source.replace('"old"', '"say \\"hi\\" \\\\ 你好"').replace(
+        'env."LR" = "1" # dotted\n',
+        'env."LR" = "2" # dotted\nmax_concurrent_nodes = 4\n',
+    ).replace("[ # first\n  \"a\", # ]\n  'b',\n]", '["c"]').replace(
+        'log_glob = "x"', '\n[notes]\nwhy = """\none\n""\\"two""\\""""\n'
+    )
+    # Long lists get a line per item, and CRLF files keep their line endings.
+    names = [f"metric_number_{index}" for index in range(8)]
+    crlf = core._with_fields(
+        "[outputs]\r\nmetrics = []\r\n",
+        {("outputs", "metrics"): names, ("title",): "a\nb"},
+        name="request.toml",
+    )
+    assert crlf.count("\n") == crlf.count("\r\n") == 14
+    assert core.tomllib.loads(crlf) == {"title": "a\nb", "outputs": {"metrics": names}}
+
+    with pytest.raises(ExpctlError, match="slurm.env.LR in request.toml; edit it by"):
+        core._with_fields(
+            'slurm = {script = "a.sh"}\n',
+            {("slurm", "env", "LR"): "2"},
+            name="request.toml",
+        )
+
+
+def test_new_and_set_change_named_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _pinned_repo(tmp_path)
+    monkeypatch.setattr(core, "find_repo_root", lambda: repo)
+    head = _commit_all(repo, "add the policy")
+    _write_pinned_request(repo, EXAMPLE_ID, head)
+    _write_pinned_request(repo, "20260102-local", head, template=LOCAL_REQUEST)
+    requests = repo / "expctl" / "requests"
+
+    # Drafts of requests and results do not keep the next request from HEAD.
+    (repo / "expctl" / "results" / EXAMPLE_ID).mkdir(parents=True)
+    (repo / "expctl" / "results" / EXAMPLE_ID / "report.md").write_text("done")
+    assert (
+        core.main(
+            [
+                *("new", "20260103-lr", "--from", EXAMPLE_ID, "--title", "LR 2"),
+                *("--set", "env.LR=2e-4", "--set", "metrics=loss gen_ppl"),
+                *("--unset", "env.NUM_SAMPLES", "--set", "question=a = b?"),
+            ]
+        )
+        == 0
+    )
+    result = json.loads(capsys.readouterr().out)
+    assert result["uncommitted_changes"] == []
+    assert {item["field"]: item["after"] for item in result["changed"]} == {
+        "title": "LR 2",
+        "slurm.env.LR": "2e-4",
+        "outputs.metrics": ["loss", "gen_ppl"],
+        "slurm.env.NUM_SAMPLES": None,
+        "question": "a = b?",
+    }
+    created = core.tomllib.loads(
+        (requests / "20260103-lr.toml").read_text(encoding="utf-8")
+    )
+    assert created["slurm"]["env"] == {"LR": "2e-4"}
+    assert "slurm.env.LR" in core._render_new_result(result)
+
+    before = (requests / "20260102-local.toml").read_text(encoding="utf-8")
+    assert (
+        core.main(
+            [
+                *("set", "local", "args=--seed 2 --name 'two words'", "gpus=2"),
+                *("notes.requirements=[]", "--unset", "env.LOCAL_VALUE"),
+            ]
+        )
+        == 0
+    )
+    result = json.loads(capsys.readouterr().out)
+    changed = core.tomllib.loads(
+        (requests / "20260102-local.toml").read_text(encoding="utf-8")
+    )
+    assert changed["local"] == {
+        "script": "scripts/run-local.py",
+        "args": ["--seed", "2", "--name", "two words"],
+        "gpus": 2,
+        "env": {},
+    }
+    assert changed["notes"] == {"requirements": []}
+    rendered = core._render_set_result(result)
+    assert "BEFORE" in rendered and "local.gpus" in rendered and "(none)" in rendered
+    unchanged = core.set_fields(
+        repo, load_config(repo), "20260102-local", [("gpus", "2")]
+    )
+    assert "nothing changed" in core._render_set_result(unchanged)
+
+    # A change that would not validate leaves the file as it was.
+    (requests / "20260102-local.toml").write_text(before, encoding="utf-8")
+    for arguments, message in (
+        (["set", "local"], "nothing to change"),
+        (["set", "local", "gpus=many"], "gpus needs a number"),
+        (["set", "local", "gpus=-1"], "local.gpus must be an integer"),
+        (["set", "local", "args='open"], "args needs a list"),
+        (["set", "local", "title= "], "title must be a non-empty string"),
+        (["set", "local", "--unset", "env.NO"], "the request has no env.NO"),
+        (["set", "local", "slurm.script=x"], "unknown field: slurm.script"),
+        (["set", "local", "scirpt=x"], "unknown field: scirpt"),
+        (["set", "local", "code.commit=x"], "expctl pin"),
+    ):
+        assert core.main(arguments) == 2, arguments
+        assert message in capsys.readouterr().err, arguments
+    assert (requests / "20260102-local.toml").read_text(encoding="utf-8") == before
+    with pytest.raises(SystemExit):
+        core.main(["set", "local", "title"])
+    assert "must look like NAME=VALUE" in capsys.readouterr().err
+    _fake_receipt(repo, "20260102-local")
+    assert core.main(["set", "local", "title=x"]) == 2
+    assert "already submitted" in capsys.readouterr().err
+
+
+def test_show_prints_the_template_of_new_requests(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _example_repo(tmp_path)
+    monkeypatch.setattr(core, "find_repo_root", lambda: repo)
+    assert core.main(["show", "--template"]) == 2
+    assert "run `expctl init`" in capsys.readouterr().err
+    template = repo / "expctl" / "templates" / "request.toml"
+    template.parent.mkdir()
+    template.write_text(core.STARTER_TEMPLATE, encoding="utf-8")
+
+    assert core.main(["show", "--template"]) == 0
+    assert json.loads(capsys.readouterr().out) == core._BUILTIN_TEMPLATE
+    with pytest.raises(SystemExit):
+        core.main(["show"])
+
+    # A draft can be read before it is valid.
+    assert core.main(["show", EXAMPLE_ID]) == 2
+    assert "is not in this clone" in capsys.readouterr().err
+    assert core.main(["show", EXAMPLE_ID, "--no-validate"]) == 0
+    draft = json.loads(capsys.readouterr().out)
+    assert draft == core.tomllib.loads(EXAMPLE_REQUEST)
+
+
 def test_new_request_uses_real_git_metadata(tmp_path: Path) -> None:
     repo = tmp_path / "My Project"
     repo.mkdir()
@@ -3164,12 +3332,10 @@ def test_receipt_summary_names_job_submitter_and_verdict(
 
 
 def test_validate_rejects_template_placeholders(tmp_path: Path) -> None:
-    filled = core._render_new_request(
+    filled = core._with_fields(
         core.STARTER_TEMPLATE,
-        experiment_id=EXAMPLE_ID,
-        branch="main",
-        commit=ZERO_COMMIT,
-        worktree="myproject-example",
+        {("id",): EXAMPLE_ID, ("code", "commit"): ZERO_COMMIT},
+        name="request.toml",
     )
     repo = _example_repo(tmp_path, filled)
     config = load_config(repo)
@@ -3496,6 +3662,28 @@ def test_report_scaffolds_from_collected_results_and_marks_reviewed(
     assert f"expctl report {EXAMPLE_ID}" in core._render_status_result(
         status, result_path=f"expctl/results/{EXAMPLE_ID}"
     )
+
+
+def test_report_takes_the_conclusion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _example_repo(tmp_path)
+    _git(repo, "init", "-q")
+    monkeypatch.chdir(repo)
+    _collected_receipt(repo, EXAMPLE_ID)
+    report = repo / "expctl" / "results" / EXAMPLE_ID / "report.md"
+
+    assert core.main(["report", EXAMPLE_ID, "--conclusion", " \n"]) != 0
+    assert "conclusion is empty" in capsys.readouterr().err
+    assert not report.exists()
+
+    text = "It passes.\r\n\r\n- Next: a longer run"
+    assert core.main(["report", EXAMPLE_ID, "--conclusion", text]) == 0
+    assert json.loads(capsys.readouterr().out)["path"].endswith("/report.md")
+    written = report.read_text(encoding="utf-8")
+    assert "| gen_ppl | 24.65 |" in written
+    assert written.endswith("\n\n## Conclusion\n\nIt passes.\n\n- Next: a longer run\n")
+    assert "<!--" not in written and "## Observations" not in written
 
 
 def _local_e2e_repo(tmp_path: Path, script_body: str) -> tuple[Path, Config]:
@@ -5517,10 +5705,7 @@ def test_overview_tells_the_author_what_the_runner_can_see(
     _git(runner, "pull", "-q", "--rebase")
     _git(runner, "push", "-q", "origin", "main")
     _git(author, "fetch", "-q")
-    assert steps()["example"] == (
-        "pull",
-        "git pull; origin/main already has its receipt",
-    )
+    assert steps()["example"] == ("pull", "git pull; origin/main has its receipt")
     human = core._render_overview(core.overview(author, load_config(author)))
     assert "origin/main has 1 commit that this checkout lacks: git pull" in human
 
@@ -5573,6 +5758,45 @@ def test_overview_rows_carry_the_facts_of_the_handoff(
         "collected_at": "2026-01-02T08:00:00+00:00",
         "execution": "FAILED",
     }
+
+
+def test_overview_knows_results_that_were_not_pulled(
+    handoff: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    author, runner = handoff
+    monkeypatch.setattr(core, "_validate_request_git", lambda *args, **options: None)
+    results = _record(
+        runner,
+        EXAMPLE_ID,
+        status="collected",
+        submitted_by="george",
+        collection={
+            "collected_at": "2026-01-02T08:00:00+00:00",
+            "scheduler": {"state": "COMPLETED"},
+        },
+    )
+    _commit_all(runner, "Results")
+    _git(runner, "push", "-q", "origin", "main")
+    _git(author, "fetch", "-q")
+
+    def pulled() -> dict[str, Any]:
+        (row,) = core.overview(author, load_config(author))["experiments"]
+        assert row["stage"] == "pull"
+        return row
+
+    row = pulled()
+    assert row["next"] == "git pull; origin/main has its results"
+    assert (row["submitted_by"], row["execution"]) == ("george", "COMPLETED")
+    assert row["collected_at"] == "2026-01-02T08:00:00+00:00"
+    assert "requested_at" not in row
+
+    # What cannot be read is still news.
+    (results / "receipt.json").write_text("{broken", encoding="utf-8")
+    _commit_all(runner, "Break it")
+    _git(runner, "push", "-q", "origin", "main")
+    _git(author, "fetch", "-q")
+    assert "execution" not in pulled()
+    assert pulled()["next"] == "git pull; origin/main has its receipt"
 
 
 def test_local_requests_wait_for_a_linux_host(

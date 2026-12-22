@@ -27,6 +27,7 @@
  * @property {string | null} [upstream]
  * @property {number} [behind]
  * @property {string} [root]
+ * @property {boolean} [push_results] whether submit and collect push by themselves
  *
  * @typedef {(message: string, ...args: (string | number)[]) => string} Translate
  */
@@ -34,22 +35,35 @@
 /** Stages in which somebody else has to act, or nobody. */
 const NOT_YOURS = new Set(['running', 'waiting', 'elsewhere']);
 
+/** Results on the remote are for the user; that a job was submitted is only good to know. @param {Experiment} row */
+function isYours(row) {
+  return !NOT_YOURS.has(row.stage) && !(row.stage === 'pull' && row.job_id && !row.collected_at);
+}
+
 /**
- * Group rows by stage, in the order expctl lists them.
+ * The stage, except that a request which is not valid is told apart from a job
+ * whose state is unclear: the one is edited, the other looked into.
+ * @param {Experiment} row
+ */
+function kindOf(row) {
+  return row.stage === 'attention' && row.next.startsWith('expctl validate') ? 'invalid' : row.stage;
+}
+
+/**
+ * What is waiting for the user, and what goes on without them, newest first.
  * @param {Experiment[]} experiments
  */
-function groupByStage(experiments) {
-  /** @type {Map<string, Experiment[]>} */
-  const groups = new Map();
-  for (const row of experiments) {
-    groups.set(row.stage, [...(groups.get(row.stage) ?? []), row]);
-  }
-  return groups;
+function groupExperiments(experiments) {
+  const rows = [...experiments].sort((a, b) => (a.id < b.id ? 1 : -1));
+  return {
+    yours: rows.filter(isYours),
+    progress: rows.filter((row) => !isYours(row)),
+  };
 }
 
 /** @param {Experiment[]} experiments */
 function countYours(experiments) {
-  return experiments.filter((row) => !NOT_YOURS.has(row.stage)).length;
+  return experiments.filter(isYours).length;
 }
 
 /** @param {string} id */
@@ -90,44 +104,111 @@ function elapsed(since, now, t) {
   return hours < 48 ? t('{0} h', hours) : t('{0} days', Math.floor(hours / 24));
 }
 
+/** @param {string | undefined} since @param {number} now @param {Translate} t */
+function ago(since, now, t) {
+  const time = elapsed(since, now, t);
+  return time && (Date.parse(since ?? '') > now - 60_000 ? t('just now') : t('{0} ago', time));
+}
+
+/** @param {(string | undefined)[]} parts */
+function join(...parts) {
+  return parts.filter(Boolean).join(' · ');
+}
+
 /**
- * The short text next to an experiment's name. Its group already says which
- * stage it is in, so this only adds who, which job, how it ended, and how long.
+ * How a job ended.
+ * @param {string | undefined} execution what the scheduler calls it
+ * @param {Translate} t
+ */
+function outcome(execution, t) {
+  const good = succeeded(execution);
+  if (good !== false) {
+    return good ? t('Succeeded') : (execution ?? '');
+  }
+  const states = (execution ?? '').split(',').map((state) => state.trim());
+  if (states.some((state) => /^(COMPLETED|MIXED)/.test(state))) {
+    return t('Partly failed');
+  }
+  const [first] = states;
+  if (states.every((state) => state === first)) {
+    if (first.startsWith('CANCELLED')) {
+      return t('Cancelled');
+    }
+    if (first === 'TIMEOUT') {
+      return t('Timed out');
+    }
+    if (first === 'OUT_OF_MEMORY') {
+      return t('Out of memory');
+    }
+  }
+  return t('Failed');
+}
+
+/** @param {Experiment} row @param {number} now @param {Translate} t */
+function submitted(row, now, t) {
+  return join(
+    row.submitted_by ? t('Submitted by {0}', row.submitted_by) : t('Submitted'),
+    ago(row.submitted_at, now, t),
+  );
+}
+
+/**
+ * Where an experiment stands, in a few words.
+ * @param {Experiment} row
+ * @param {number} now
+ * @param {Translate} t
+ */
+function statusOf(row, now, t) {
+  switch (kindOf(row)) {
+    case 'share':
+      return t('Not pushed yet');
+    case 'pull':
+      if (row.collected_at) {
+        return join(t('Results have arrived'), ago(row.collected_at, now, t));
+      }
+      return row.job_id ? submitted(row, now, t) : t('News on the remote');
+    case 'submit':
+      return t('Ready to submit');
+    case 'waiting':
+      return join(t('Waits for the runner'), elapsed(row.requested_at, now, t));
+    case 'running': {
+      const state = /RUNNING/i.test(row.status)
+        ? t('Running')
+        : /PENDING/i.test(row.status)
+          ? t('Queued')
+          : t('Submitted');
+      return join(state, elapsed(row.submitted_at, now, t));
+    }
+    case 'elsewhere':
+      return submitted(row, now, t);
+    case 'collect':
+      return join(outcome(row.status, t), t('to be collected'));
+    case 'report':
+      return join(outcome(row.execution, t) || t('Results are here'), ago(row.collected_at, now, t));
+    case 'invalid':
+      return t('Not valid yet');
+    case 'attention':
+      return t('Needs attention');
+    case 'reviewed':
+      return t('Done');
+    case 'closed':
+      return t('Closed');
+    default:
+      return row.next;
+  }
+}
+
+/**
+ * The short text next to an experiment's name.
  * @param {Experiment} row
  * @param {number} now
  * @param {Translate} t
  */
 function describe(row, now, t) {
-  const job = row.job_id ? t('job {0}', row.job_id) : '';
-  /** @type {(string | undefined)[]} */
-  let parts = [];
-  switch (row.stage) {
-    case 'submit':
-    case 'waiting':
-      parts = [elapsed(row.requested_at, now, t)];
-      break;
-    case 'running':
-      // Job IDs can be long, so they come last.
-      parts = [row.status, elapsed(row.submitted_at, now, t), job];
-      break;
-    case 'elsewhere':
-      parts = [row.submitted_by, elapsed(row.submitted_at, now, t), job];
-      break;
-    case 'collect':
-      parts = [row.status, job];
-      break;
-    case 'report':
-      parts = [row.execution, elapsed(row.collected_at, now, t)];
-      break;
-    case 'share':
-    case 'pull':
-    case 'attention':
-    case 'reviewed':
-    case 'closed':
-      // The title of an invalid request is what is wrong with it.
-      return row.title.split('\n')[0];
-  }
-  return parts.filter(Boolean).join(' · ') || row.next;
+  // The title of an invalid request is what is wrong with it.
+  return ['attention', 'reviewed', 'closed'].includes(row.stage)
+    ? row.title.split('\n')[0]
+    : statusOf(row, now, t);
 }
 
 /**
@@ -143,34 +224,51 @@ function succeeded(execution) {
   return states.some((state) => failed.test(state)) ? false : undefined;
 }
 
+/** How much is known to have happened: 1 if a job was submitted, 2 if it has results. @param {Experiment} row */
+function progressOf(row) {
+  switch (row.stage) {
+    case 'elsewhere':
+      return 1;
+    case 'pull':
+      return row.collected_at ? 2 : 1;
+    case 'report':
+      return 2;
+    default:
+      return 0;
+  }
+}
+
 /**
- * What happened between two overviews that is worth a notification.
+ * What happened between two overviews that is worth a notification. It makes
+ * no difference whether it was pulled or is still on the remote.
  * @param {Experiment[]} before
  * @param {Experiment[]} after
- * @returns {{ kind: 'upstream' | 'submitted' | 'finished' | 'results', rows: Experiment[] }[]}
+ * @returns {{ kind: 'submitted' | 'finished' | 'results', rows: Experiment[] }[]}
  */
 function news(before, after) {
-  const stages = new Map(before.map((row) => [row.id, row.stage]));
-  /** @param {string} stage @param {(from: string | undefined) => boolean} arrived */
-  const entered = (stage, arrived) =>
+  const known = new Map(before.map((row) => [row.id, row]));
+  /** @param {(row: Experiment, from: Experiment) => boolean} happened */
+  const rows = (happened) =>
     after.filter((row) => {
-      const from = stages.get(row.id);
-      return row.stage === stage && from !== stage && arrived(from);
+      const from = known.get(row.id);
+      return from !== undefined && happened(row, from);
     });
-  /** @param {string | undefined} from */
-  const wasOpen = (from) => from !== undefined;
+  /** @param {number} progress */
+  const reached = (progress) =>
+    rows(
+      (row, from) =>
+        progressOf(row) === progress &&
+        progressOf(from) < progress &&
+        // Somebody who runs it on this machine knows about it.
+        !['collect', 'running'].includes(from.stage),
+    );
   return [
-    { kind: /** @type {const} */ ('upstream'), rows: entered('pull', () => true) },
-    { kind: /** @type {const} */ ('submitted'), rows: entered('elsewhere', wasOpen) },
+    { kind: /** @type {const} */ ('submitted'), rows: reached(1) },
     {
       kind: /** @type {const} */ ('finished'),
-      rows: entered('collect', (from) => from === 'running'),
+      rows: rows((row, from) => row.stage === 'collect' && from.stage === 'running'),
     },
-    {
-      // Somebody who collects on this machine knows about it.
-      kind: /** @type {const} */ ('results'),
-      rows: entered('report', (from) => wasOpen(from) && from !== 'collect' && from !== 'running'),
-    },
+    { kind: /** @type {const} */ ('results'), rows: reached(2) },
   ].filter(({ rows }) => rows.length > 0);
 }
 
@@ -244,26 +342,132 @@ function escapeMarkdown(text) {
 }
 
 /**
- * The commit message for new or changed requests.
- * @param {string[]} ids
+ * What can be done with an experiment, the usual next step first. These are
+ * names of commands; the menus in package.json offer the same ones.
+ * @param {string} kind
+ * @returns {string[]}
  */
-function requestMessage(ids) {
-  return ids.length > 3
-    ? `Request ${ids.length} experiments`
-    : `Request ${ids.map(shortName).join(', ')}`;
+function actionsFor(kind) {
+  switch (kind) {
+    case 'share':
+      return ['share', 'edit', 'pin', 'newFrom', 'close'];
+    case 'pull':
+      return ['pull', 'newFrom'];
+    case 'submit':
+      return ['submit', 'edit', 'pin', 'newFrom', 'close'];
+    case 'waiting':
+      return ['copyCommands', 'edit', 'pin', 'newFrom', 'close'];
+    case 'running':
+      return ['followLogs', 'newFrom'];
+    case 'elsewhere':
+      return ['refresh', 'newFrom', 'rerun', 'close'];
+    case 'collect':
+      return ['collect', 'newFrom', 'rerun', 'close'];
+    case 'report':
+      return ['report', 'newFrom', 'rerun', 'editReport', 'close'];
+    case 'invalid':
+      return ['edit', 'pin', 'newFrom', 'close'];
+    case 'attention':
+      return ['next', 'newFrom', 'close'];
+    case 'reviewed':
+      return ['newFrom', 'editReport', 'rerun'];
+    case 'closed':
+      return ['reopen', 'newFrom'];
+    default:
+      return ['newFrom'];
+  }
+}
+
+/**
+ * How far an experiment is on its way from request to report.
+ * @param {Experiment} row
+ * @returns {{ name: 'push' | 'job' | 'results' | 'report', state: 'done' | 'current' | 'open' }[]}
+ */
+function stepsOf(row) {
+  /** The step that is next, by stage. @type {Record<string, number>} */
+  const position = {
+    share: 0,
+    submit: 1,
+    waiting: 1,
+    running: 2,
+    elsewhere: 2,
+    collect: 2,
+    report: 3,
+    reviewed: 4,
+  };
+  // News on the remote is as far as its receipt says, but has to be pulled.
+  const current =
+    position[row.stage] ?? (row.collected_at ? (row.stage === 'pull' ? 2 : 3) : row.job_id ? 2 : kindOf(row) === 'invalid' ? 0 : 1);
+  return /** @type {const} */ (['push', 'job', 'results', 'report']).map((name, index) => ({
+    name,
+    state: index < current ? 'done' : index === current && row.stage !== 'closed' ? 'current' : 'open',
+  }));
+}
+
+/**
+ * Metrics of one or more experiments side by side, one column for each log.
+ * @param {{ name: string, metrics: Record<string, unknown> }[]} experiments
+ * @param {string[]} wanted the metrics that the request asks for, shown first
+ */
+function metricsTable(experiments, wanted) {
+  const columns = experiments.flatMap(({ name, metrics }) =>
+    Object.entries(metrics)
+      .filter(([, values]) => values !== null && typeof values === 'object')
+      .map(([log, values]) => ({
+        name,
+        log,
+        values: /** @type {Record<string, unknown>} */ (values),
+      })),
+  );
+  const names = new Set([...wanted, ...columns.flatMap(({ values }) => Object.keys(values))]);
+  return {
+    columns: columns.map(({ name, log }) => ({ name, log })),
+    rows: [...names].map((name) => ({
+      name,
+      wanted: wanted.includes(name),
+      values: columns.map(({ values }) => values[name]),
+    })),
+  };
+}
+
+/**
+ * The section of a report that says what follows, or nothing while it is empty.
+ * @param {string} report
+ */
+function conclusionOf(report) {
+  const [, text = ''] = /^## (?:Conclusion|结论)[^\n]*\n([^]*?)(?=^## |(?![^]))/m.exec(report) ?? [];
+  return text.replace(/<!--[^]*?-->/g, '').trim();
+}
+
+/** A number with the digits that matter in a comparison. @param {unknown} value */
+function formatMetric(value) {
+  if (value === undefined || value === null) {
+    return '–';
+  }
+  return typeof value === 'number' && !Number.isInteger(value)
+    ? String(Number(value.toPrecision(5)))
+    : String(value);
 }
 
 module.exports = {
+  actionsFor,
+  ago,
+  conclusionOf,
   countYours,
   describe,
   displayNames,
   elapsed,
   escapeMarkdown,
   findKey,
-  groupByStage,
+  formatMetric,
+  groupExperiments,
+  kindOf,
   locateProblems,
+  metricsTable,
   news,
-  requestMessage,
+  outcome,
   shortName,
+  statusOf,
+  stepsOf,
   succeeded,
 };
