@@ -3,7 +3,7 @@
   "displayName": "expctl",
   "description": "%description%",
   "version": "0.2.0",
-  "publisher": "xfeng01",
+  "publisher": "pride7",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -27,7 +27,7 @@
     "check": "tsc -p jsconfig.json && tsc -p media/jsconfig.json",
     "test": "node --test test/model.test.js",
     "test:vscode": "node test/launch.js",
-    "package": "npx --yes @vscode/vsce package"
+    "package": "npx --yes @vscode/vsce package --baseContentUrl https://github.com/xfeng01/expctl/blob/HEAD/vscode --baseImagesUrl https://github.com/xfeng01/expctl/raw/HEAD/vscode"
   },
   "devDependencies": {
     "@types/node": "^20.0.0",

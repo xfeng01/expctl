@@ -39,7 +39,7 @@ function answering(name, ...answers) {
 async function run() {
   const author = vscode.workspace.workspaceFolders?.[0].uri.fsPath ?? '';
   const runner = path.join(path.dirname(author), 'runner');
-  const extension = vscode.extensions.getExtension('xfeng01.expctl');
+  const extension = vscode.extensions.getExtension('pride7.expctl');
   assert.ok(extension);
   const { repositories, tree, view, page } = await extension.activate();
   const [repository] = repositories();
@@ -220,7 +220,9 @@ async function run() {
       );
       assert.equal(problems[0].source, 'expctl');
       assert.match(document.lineAt(problems[0].range.start.line).text, /^question = /);
-      await until('the draft', () => find('by-hand').catch(() => undefined));
+      // A refresh that was under way may have asked Git before the file was there.
+      await until('the draft', () => repository.outbox.changed.some((/** @type {any} */ entry) => entry.id === id));
+      await until('its row', () => find('by-hand').catch(() => undefined));
       const lenses = /** @type {vscode.CodeLens[]} */ (
         await vscode.commands.executeCommand('vscode.executeCodeLensProvider', uri)
       );

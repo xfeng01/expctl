@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- The publisher of the VS Code extension is now `pride7`. VS Code takes it for
+  another extension, so uninstall `xfeng01.expctl` before installing it.
+
 ## 0.16.0 — 2026-12-22
 
 - `expctl new` takes `--set NAME=VALUE` and `--unset NAME`, so a variation of an
