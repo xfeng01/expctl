@@ -230,7 +230,7 @@ Every command, by workflow stage: expctl --help
 
 `[slurm]` 请求要在有 `sbatch` 的机器上提交，`[local]` 请求可以在任意 Linux 主机上提交。别人能看到什么，是按最近一次 `git fetch` 的结果判断的，`expctl` 不会为此联网；上游分支有本机没拉的提交时会另外提示。命令里用短名指代请求，只有和其他请求重名时才写完整 ID；同一阶段有多个请求时，还会给出 `expctl submit --all` 或 `expctl collect --all`。输出到管道或文件时是 JSON，每行带 `stage` 和 `next` 字段。`expctl --help` 按工作流阶段分组列出全部命令。
 
-也可以在 VS Code 里完成这些事：[VS Code 插件](../vscode/README.md)列出你或 AI 写好的请求，过目后点一下就推送，并复制要发给对方的命令；对方把结果推回来时会通知你，点“查看”就能看到指标，结论也直接在页面上写。
+也可以在 VS Code 里完成这些事：[VS Code 插件](../vscode/README.md)（在[扩展商店](https://marketplace.visualstudio.com/items?itemName=pride7.expctl)搜索 `expctl` 安装）列出你或 AI 写好的请求，过目后点一下就推送，并复制要发给对方的命令；对方把结果推回来时会通知你，点“查看”就能看到指标，结论也直接在页面上写。
 
 在执行主机上的项目仓库中运行：
 

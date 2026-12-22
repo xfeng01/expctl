@@ -638,12 +638,15 @@ it with SLURM manually.
 With the [VS Code extension](vscode/README.md), you check the requests that you or an
 agent wrote, push them with one click, and copy the commands for whoever runs them.
 When the results come back, it tells you and shows them on a page where you write the
-conclusion. It lives in `vscode/` and has its own version. To install it from
-a checkout, with Node.js:
+conclusion. Install it from the
+[Marketplace](https://marketplace.visualstudio.com/items?itemName=pride7.expctl): search
+for `expctl` in the Extensions view, or run
 
 ```bash
-cd vscode && npm run package && code --install-extension expctl-0.2.0.vsix
+code --install-extension pride7.expctl
 ```
+
+It lives in `vscode/` and has its own version.
 
 ## Further reading
 

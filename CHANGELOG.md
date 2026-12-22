@@ -2,8 +2,10 @@
 
 ## Unreleased
 
-- The publisher of the VS Code extension is now `pride7`. VS Code takes it for
-  another extension, so uninstall `xfeng01.expctl` before installing it.
+- The VS Code extension is in the
+  [Marketplace](https://marketplace.visualstudio.com/items?itemName=pride7.expctl) as
+  `pride7.expctl`. VS Code takes it for another extension than `xfeng01.expctl`,
+  so uninstall that one.
 
 ## 0.16.0 — 2026-12-22
 
