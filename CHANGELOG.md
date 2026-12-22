@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.16.0 — 2026-12-22
 
 - `expctl new` takes `--set NAME=VALUE` and `--unset NAME`, so a variation of an
   earlier request is one command: `expctl new lr-high --from lr-sweep --title
