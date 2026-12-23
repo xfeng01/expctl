@@ -92,6 +92,9 @@ Submit all 2 experiments? [y/N, or numbers to pick some] 2
 No further action is needed. The logs and metrics of each job are pushed as soon as it
 ends, whether it succeeded or failed.
 
+- **Worktrees:** each job runs in its own directory next to the repository. It is
+  removed after a success, unless it holds files that exist nowhere else. Failed jobs
+  keep theirs until `expctl clean <id>`.
 - **Interruptions:** submitted jobs continue, and another `expctl run` resumes the work.
 - **Without SLURM:** add `--backend local` to run the jobs on the machine itself.
 - **Sensitive logs:** logs are pushed without review. Add `--no-push` if they may contain

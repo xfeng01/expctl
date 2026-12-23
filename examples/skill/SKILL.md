@@ -78,6 +78,8 @@ weaken the repository's own cluster and branch rules here.
   written by the author.
 - Do not run `expctl clean <id>` unless the operator explicitly requests
   worktree cleanup after collection; preview it with `--dry-run` first.
+  `expctl run` removes the worktrees of successful jobs by itself. Never delete
+  files in a worktree to make `clean` accept it without asking the operator.
 - If a receipt says `preparing`, `submitting`, or `submission_unknown`, stop and
   ask the operator to reconcile it with the configured backend. For SLURM,
   check the scheduler. Do not delete it, rerun it, or infer that no work exists

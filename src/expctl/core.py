@@ -21,6 +21,7 @@ import argparse
 import contextlib
 import dataclasses
 import datetime as dt
+import filecmp
 import fnmatch
 import getpass
 import hashlib
@@ -4478,11 +4479,51 @@ def _other_uncollected_worktree_claims(
     return sorted(claims)
 
 
+def _worktree_leftovers(worktree: Path, logs: Path) -> list[str]:
+    """What would be lost with a worktree: edits, and files that are only there.
+
+    Not counted are links, such as those to the shared directories, copies of
+    the collected `logs`, and Python's caches. A shared directory that the main
+    checkout does not have is a real one here, and its files do count.
+    """
+    listing = _run(
+        [
+            "git",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--no-renames",
+            "--untracked-files=all",
+            "--ignored=traditional",
+            "--ignore-submodules=none",
+        ],
+        cwd=worktree,
+        text=False,
+    )
+    leftovers: list[str] = []
+    for entry in filter(None, os.fsdecode(listing.stdout).split("\0")):
+        status, name = entry[:2], entry[3:]
+        source = worktree / name
+        copy = logs / source.name
+        if status in {"??", "!!"} and (
+            source.is_symlink()
+            or "__pycache__" in PurePosixPath(name).parts
+            or (
+                source.is_file()
+                and copy.is_file()
+                and filecmp.cmp(source, copy, shallow=False)
+            )
+        ):
+            continue
+        leftovers.append(name)
+    return leftovers
+
+
 def _validate_clean_worktree(
     repo: Path,
-    config: Config,
     request: dict[str, Any],
     worktree: Path,
+    logs: Path,
 ) -> None:
     if not (worktree / ".git").exists():
         raise ExpctlError(f"existing path is not a Git worktree: {worktree}")
@@ -4494,7 +4535,14 @@ def _validate_clean_worktree(
     expected = request["code"]["commit"]
     if actual != expected:
         raise ExpctlError(f"worktree {worktree} is at {actual}, expected {expected}")
-    _check_worktree_clean(worktree, config.shared_dirs)
+    if leftovers := _worktree_leftovers(worktree, logs):
+        more = len(leftovers) - 3
+        raise ExpctlError(
+            f"{worktree} has changes or files that are nowhere else; move or "
+            "delete them first: "
+            + ", ".join(leftovers[:3])
+            + (f", and {more} more" if more > 0 else "")
+        )
 
 
 def clean_request(
@@ -4532,7 +4580,10 @@ def _clean_request_locked(
     dry_run: bool = False,
     worktree_root: Path | None = None,
 ) -> dict[str, Any]:
-    """Remove a collected experiment's verified detached worktree."""
+    """Remove a collected experiment's verified detached worktree.
+
+    The receipt does not mention it, because it has been pushed by now.
+    """
     request, receipt, receipt_path, worktree = _receipt_worktree_context(
         repo,
         config,
@@ -4544,16 +4595,6 @@ def _clean_request_locked(
             f"refusing to remove worktree before results are collected "
             f"(receipt status: {receipt.get('status', 'invalid')})"
         )
-    if isinstance(receipt.get("cleanup"), dict):
-        cleanup = receipt["cleanup"]
-        return {
-            "experiment_id": experiment_id,
-            "worktree": str(worktree),
-            "removed": False,
-            "worktree_exists": worktree.exists(),
-            "already_removed_at": cleanup.get("removed_at"),
-            "dry_run": dry_run,
-        }
     claims = _other_uncollected_worktree_claims(repo, config, worktree, experiment_id)
     if claims:
         raise ExpctlError(
@@ -4571,7 +4612,8 @@ def _clean_request_locked(
     if not worktree_exists:
         return result
 
-    _validate_clean_worktree(repo, config, request, worktree)
+    logs = receipt_path.parent / "logs"
+    _validate_clean_worktree(repo, request, worktree, logs)
     if dry_run:
         return result
 
@@ -4587,23 +4629,9 @@ def _clean_request_locked(
         if not worktree.exists():
             result["worktree_exists"] = False
             return result
-        _validate_clean_worktree(repo, config, request, worktree)
+        _validate_clean_worktree(repo, request, worktree, logs)
         _run(["git", "worktree", "remove", "--force", str(worktree)], cwd=repo)
 
-    cleanup = {
-        "removed_at": dt.datetime.now(dt.UTC).isoformat(),
-        "removed_by": getpass.getuser(),
-        "worktree": str(worktree),
-    }
-    receipt["cleanup"] = cleanup
-    try:
-        _atomic_write_json(receipt_path, receipt)
-    except ExpctlError as exc:
-        raise ExpctlError(
-            f"worktree {worktree} was removed, but cleanup could not be recorded "
-            f"in {receipt_path}: {exc}"
-        ) from exc
-    result.update(cleanup)
     result["removed"] = True
     result["worktree_exists"] = False
     return result
@@ -5626,6 +5654,8 @@ class _Pusher:
         self.config = config
         self.enabled = enabled
         self.unsent: dict[str, None] = {}
+        # Experiments whose results the remote has from another submission.
+        self.refused: set[str] = set()
         self.error: str | None = None
         self.failing_since = self.due = self.delay = 0.0
 
@@ -5661,6 +5691,7 @@ class _Pusher:
         if result is not None:
             if result["pushed"]:
                 _say(f"pushed to {result['upstream']} ({result['commit'][:7]})")
+            self.refused.update(result.get("refused", {}))
             _tell_push({**result, "pushed": []})
 
     def retry(self) -> None:
@@ -5708,6 +5739,8 @@ class ExperimentRun:
         self.submitted: list[str] = []
         self.collected: list[dict[str, Any]] = []
         self.failed: list[dict[str, str]] = []
+        # How many of the collected ones `clean` has looked at.
+        self.cleaned = 0
 
     def say(self, message: str) -> None:
         self.news_at = time.monotonic()
@@ -5852,6 +5885,36 @@ class ExperimentRun:
         del self.following[experiment_id]
         self.pusher.push([experiment_id], action="collect")
 
+    def clean(self) -> None:
+        """Remove the worktrees of successful jobs once their results are pushed."""
+        if not self.pusher.enabled or self.pusher.error is not None:
+            return
+        for result in self.collected[self.cleaned :]:
+            self.cleaned += 1
+            experiment_id = result["experiment_id"]
+            receipt_path = (
+                result_dir(self.repo, self.config, experiment_id) / "receipt.json"
+            )
+            try:
+                receipt = _load_receipt(receipt_path)
+                worktree = receipt.get("worktree")
+                if not worktree or not _submitted_here(receipt, by_anyone=False):
+                    continue
+                if result["state"] != "COMPLETED":
+                    why = f" {worktree}, as the job is {result['state']}"
+                elif experiment_id in self.pusher.refused:
+                    why = f" {worktree}, as its results were not pushed"
+                else:
+                    clean_request(self.repo, self.config, experiment_id)
+                    self.say(f"removed the worktree of {experiment_id}")
+                    continue
+            except (ExpctlError, OSError) as exc:
+                why = f": {exc}"
+            self.say(
+                f"{experiment_id} keeps its worktree{why}\n"
+                f"When it is not needed any more: expctl clean {experiment_id}"
+            )
+
     def finish(self) -> dict[str, Any]:
         """Run until every job is collected and everything is pushed."""
         # What an interrupted run could not push any more.
@@ -5868,6 +5931,7 @@ class ExperimentRun:
             if self.waiting:
                 self.submit()
             self.pusher.retry()
+            self.clean()
             if not (self.waiting or self.following or self.pusher.is_worth_waiting()):
                 break
             recent = time.monotonic() - self.news_at < RUN_POLL_SLOWS_AFTER
@@ -7237,33 +7301,24 @@ def _render_rerun_result(result: dict[str, Any]) -> str:
 
 def _render_clean_result(result: dict[str, Any]) -> str:
     experiment_id = str(result["experiment_id"])
-    if result.get("already_removed_at"):
-        heading = "WORKTREE ALREADY CLEAN"
-        action = "already removed"
-        next_steps = None
-    elif result.get("dry_run"):
+    next_steps = None
+    if result.get("dry_run"):
         heading = "CLEANUP PREVIEW"
         action = "would remove" if result.get("worktree_exists") else "already absent"
-        next_steps = (
-            [shlex.join(["expctl", "clean", experiment_id])]
-            if result.get("worktree_exists")
-            else None
-        )
+        if result.get("worktree_exists"):
+            next_steps = [shlex.join(["expctl", "clean", experiment_id])]
     elif result.get("removed"):
         heading = "WORKTREE REMOVED"
         action = "removed"
-        next_steps = ["Commit the updated receipt when you are ready."]
     else:
         heading = "WORKTREE ALREADY CLEAN"
-        action = "already removed"
-        next_steps = None
+        action = "already absent"
     return _render_summary(
         heading,
         [
             ("Experiment", experiment_id),
             ("Worktree", result["worktree"]),
             ("Action", action),
-            ("Removed", result.get("removed_at") or result.get("already_removed_at")),
         ],
         next_steps=next_steps,
     )
@@ -8685,7 +8740,8 @@ def _parser() -> argparse.ArgumentParser:
             "Do everything that running experiments for somebody takes: pull, show "
             "the requests and ask before submitting them, push the receipts, wait "
             "for the jobs, and collect and push each result as soon as its job has "
-            "ended. Start it again after an interruption and it continues."
+            "ended. The worktrees of successful jobs are removed after that. Start "
+            "it again after an interruption and it continues."
         ),
     )
     _add_experiment_ids(run, "run (default: all that this host can run)")

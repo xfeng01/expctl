@@ -2795,18 +2795,65 @@ def test_clean_only_removes_a_collected_verified_worktree(
     assert preview["removed"] is False
     assert worktree.is_dir()
 
+    before = receipt_path.read_bytes()
     result = core.clean_request(repo, config, EXAMPLE_ID, worktree_root=worktree_root)
-    saved = json.loads(receipt_path.read_text(encoding="utf-8"))
 
     assert result["removed"] is True
     assert not worktree.exists()
-    assert saved["cleanup"]["worktree"] == str(worktree.resolve())
+    # Nothing to commit, as the receipt has been pushed already.
+    assert receipt_path.read_bytes() == before
     assert (
         core.clean_request(repo, config, EXAMPLE_ID, worktree_root=worktree_root)[
             "removed"
         ]
         is False
     )
+
+
+def test_clean_keeps_a_worktree_with_files_that_are_nowhere_else(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.name", "expctl tests")
+    _git(repo, "config", "user.email", "expctl@example.invalid")
+    (repo / "train.py").write_text("value = 1\n", encoding="utf-8")
+    (repo / ".gitignore").write_text("__pycache__/\nruns/\n", encoding="utf-8")
+    commit = _commit_all(repo, "initial")
+    # The logs are not in a shared directory, and the checkout has no `runs`.
+    text = EXAMPLE_REQUEST.replace(ZERO_COMMIT, commit)
+    _example_repo(repo, text.replace("logs/example-", "out/example-"))
+    config = load_config(repo)
+    worktree = tmp_path / "myproject-example"
+    _ensure_worktree(repo, worktree, commit)
+    receipt_path = _collectable_receipt(repo, worktree)
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    receipt_path.write_text(json.dumps({**receipt, "status": "collected"}))
+    for guard in ("_result_collection_guard", "_worktree_submission_guard"):
+        monkeypatch.setattr(core, guard, lambda *args: core.contextlib.nullcontext())
+    for name in ("out/example-123.out", "__pycache__/train.pyc", "runs/模型.pt"):
+        (worktree / name).parent.mkdir()
+        (worktree / name).write_text(f"{name}\n", encoding="utf-8")
+    log = receipt_path.parent / "logs" / "example-123.out"
+    log.parent.mkdir()
+    log.write_text("not all of it", encoding="utf-8")
+
+    def refused() -> str:
+        with pytest.raises(ExpctlError, match="files that are nowhere else") as error:
+            core.clean_request(repo, config, EXAMPLE_ID)
+        return str(error.value).rpartition(": ")[2]
+
+    assert refused() == "out/example-123.out, runs/模型.pt"
+    shutil.copy(worktree / "out" / "example-123.out", log)
+    assert refused() == "runs/模型.pt"
+    (worktree / "runs" / "模型.pt").unlink()
+    (worktree / "train.py").write_text("value = 2\n", encoding="utf-8")
+    assert refused() == "train.py"
+    _git(worktree, "checkout", "-q", "train.py")
+
+    assert core.clean_request(repo, config, EXAMPLE_ID)["removed"] is True
+    assert not worktree.exists()
 
 
 def test_an_active_job_blocks_reuse_of_its_worktree(
@@ -5916,32 +5963,50 @@ def test_run_takes_requests_from_the_author_and_returns_their_results(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     author, runner = handoff
-    script = 'echo "gen_ppl: 3.5"\n[ "$NAME" != bad ] || { echo oops; exit 3; }\n'
-    _author_requests(author, script, "good", "bad")
+    script = (
+        'echo "gen_ppl: 3.5"\n[ "$NAME" != bad ] || { echo oops; exit 3; }\n'
+        '[ "$NAME" != extra ] || echo weights > model.pt\n'
+    )
+    _author_requests(author, script, "good", "bad", "extra")
     monkeypatch.chdir(runner)
     monkeypatch.setattr(core, "RUN_POLL_SECONDS", (0.1, 0.1))
 
     # Neither the new requests nor their names are known here before the pull.
-    assert core.main(["run", "good", "bad", "--yes"]) == 0
+    assert core.main(["run", "good", "bad", "extra", "--yes"]) == 0
 
     captured = capsys.readouterr()
     result = json.loads(captured.out)
-    assert result["submitted"] == ["20260102-good", "20260102-bad"]
+    assert result["submitted"] == ["20260102-good", "20260102-bad", "20260102-extra"]
     assert {row["experiment_id"]: row["state"] for row in result["collected"]} == {
         "20260102-good": "COMPLETED",
         "20260102-bad": "FAILED",
+        "20260102-extra": "COMPLETED",
     }
     assert (result["failed"], result["pushed"]) == ([], True)
     assert "instructions: Needs the big nodes." in captured.err
     assert "20260102-good is COMPLETED after 1 h 35 min" in captured.err
 
+    # Worktrees that nobody needs any more are gone, and nothing else is.
+    place = runner.parent
+    assert "removed the worktree of 20260102-good" in captured.err
+    assert f"20260102-bad keeps its worktree {place / 'bad'}, as the" in captured.err
+    assert "move or delete them first: model.pt\n" in captured.err
+    assert [(place / name).exists() for name in ("good", "bad", "extra")] == [
+        False,
+        True,
+        True,
+    ]
+    assert (runner / "logs" / "example-100_0.out").is_file()  # a shared directory
+    assert _git(runner, "status", "--porcelain", "expctl") == ""
+
     # The author knows of the submission before the results, and of a failure
     # as much as of a success.
     _git(author, "pull", "-q", "--ff-only")
-    subjects = _git(author, "log", "--format=%s", "--reverse", "-3").splitlines()
-    assert subjects[0] == "expctl: submit 2 experiments"
+    subjects = _git(author, "log", "--format=%s", "--reverse", "-4").splitlines()
+    assert subjects[0] == "expctl: submit 3 experiments"
     assert sorted(subjects[1:]) == [
         "expctl: collect 20260102-bad",
+        "expctl: collect 20260102-extra",
         "expctl: collect 20260102-good",
     ]
     config = load_config(author)
@@ -6055,7 +6120,9 @@ def _slurm_answers(
     )
 
 
-def _collects(monkeypatch: pytest.MonkeyPatch, clock: _Clock) -> list[float]:
+def _collects(
+    monkeypatch: pytest.MonkeyPatch, clock: _Clock, **fields: Any
+) -> list[float]:
     """Collect without a worktree; returns when that happened."""
     times: list[float] = []
 
@@ -6063,10 +6130,23 @@ def _collects(monkeypatch: pytest.MonkeyPatch, clock: _Clock) -> list[float]:
         times.append(clock.now - 1000)
         scheduler = core._scheduler_status(repo, "42")
         collection = {"scheduler": scheduler, "missing_metrics": []}
-        _record(repo, experiment_id, status="collected", collection=collection)
+        _record(
+            repo, experiment_id, status="collected", collection=collection, **fields
+        )
         return collection
 
     monkeypatch.setattr(core, "collect_request", collect)
+    return times
+
+
+def _cleans(monkeypatch: pytest.MonkeyPatch, clock: _Clock) -> list[float]:
+    """Only note when a worktree would have been removed."""
+    times: list[float] = []
+
+    def clean(*args: Any) -> None:
+        times.append(clock.now - 1000)
+
+    monkeypatch.setattr(core, "clean_request", clean)
     return times
 
 
@@ -6154,7 +6234,8 @@ def test_run_keeps_trying_to_push(
 ) -> None:
     runner, clock = running
     _slurm_answers(monkeypatch, ("RUNNING", ""), (None, "COMPLETED"))
-    _collects(monkeypatch, clock)
+    _collects(monkeypatch, clock, worktree=str(runner))
+    cleaned = _cleans(monkeypatch, clock)
     push = core.push_results
     tried: list[float] = []
 
@@ -6174,6 +6255,7 @@ def test_run_keeps_trying_to_push(
     waits = [later - earlier for earlier, later in itertools.pairwise(tried)]
     assert waits[-1] > waits[-2] > 60
     assert _git(runner, "status", "--porcelain") == ""
+    assert cleaned == [tried[-1]]  # not before the results were pushed
 
     # A push that can never work does not keep the command running forever.
     _record(runner, EXAMPLE_ID)
@@ -6184,6 +6266,43 @@ def test_run_keeps_trying_to_push(
     monkeypatch.setattr(core, "push_results", never)
     monkeypatch.setattr(core, "RUN_PUSH_PATIENCE", 3600.0)
     assert core.main(["run"]) == 2
+    assert len(cleaned) == 1
+
+
+@pytest.mark.parametrize(
+    ("state", "options", "submitted_by", "kept"),
+    [
+        ("FAILED", [], None, ", as the job is FAILED"),
+        ("COMPLETED", ["--no-push"], None, None),
+        ("COMPLETED", [EXAMPLE_ID], "somebody-else", None),
+        ("COMPLETED", ["refused"], None, ", as its results were not pushed"),
+    ],
+)
+def test_run_keeps_worktrees_that_somebody_may_need(
+    running: tuple[Path, _Clock],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    state: str,
+    options: list[str],
+    submitted_by: str | None,
+    kept: str | None,
+) -> None:
+    runner, clock = running
+    _slurm_answers(monkeypatch, (None, state))
+    _collects(monkeypatch, clock, worktree=str(runner), submitted_by=submitted_by)
+    cleaned = _cleans(monkeypatch, clock)
+    if options == ["refused"]:
+        options = []
+        answer = {"pushed": [], "refused": {EXAMPLE_ID: "job 41"}, "ignored": []}
+        answer["upstream"] = "origin/main"
+        monkeypatch.setattr(core, "push_results", lambda *args, **more: answer)
+
+    assert core.main(["run", *options]) == 0
+
+    assert cleaned == []
+    told = capsys.readouterr().err
+    assert ("keeps its worktree" in told) is (kept is not None)
+    assert kept is None or f"keeps its worktree {runner}{kept}" in told
 
 
 def test_run_asks_before_it_submits(

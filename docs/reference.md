@@ -59,6 +59,10 @@ What `expctl run` does in detail:
   later is tried again.
 - Failed jobs are collected and pushed like the others, so that the author sees
   the error soon. If a job leaves nothing to collect, the receipt says why.
+- The worktree of a job that is `COMPLETED` is removed once its results are
+  pushed. When the job failed, or when it left files that are nowhere else, such
+  as a checkpoint, the worktree stays and `run` says so. It also stays with
+  `--no-push`, and when somebody else submitted the job.
 - When GPUs or the node budget are taken, the request waits for them.
 - A job that SLURM may put back into the queue, for example a preempted one, is
   only collected once it has stayed away for ten minutes.
@@ -104,7 +108,10 @@ overwrites results. A missing metric is recorded, but is no error.
 
 `logs` reads the submitted worktree while a job is active and the collected
 result directory afterward. `clean` only removes a verified worktree after
-collection and refuses one still claimed by an uncollected rerun.
+collection and refuses one still claimed by an uncollected rerun. It also
+refuses when something would be lost, that is, changed files and files that are
+nowhere else; links to shared directories, collected logs, and `__pycache__` do
+not count. Save or delete those files first.
 
 `--skip-node-check` applies only to SLURM submissions. It bypasses the
 cross-job node-budget check and requires explicit operator authorization.

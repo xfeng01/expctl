@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- `expctl run` removes the worktree of a job that succeeded, once its results are
+  pushed. Failed jobs keep theirs, so that somebody can look at them.
+- `clean` refuses only when files would be lost: changes, and files that are nowhere
+  else. Collected logs and `__pycache__` no longer keep a worktree. Files in a shared
+  directory that the main checkout does not have now do; they were deleted before.
+- `clean` leaves the receipt as it is, so that there is nothing to commit afterwards.
 - The README and the Chinese guide are short now: what the author does, what the
   runner does, and common questions. Everything else moved to a reference in
   [English](docs/reference.md) and [Chinese](docs/reference.zh.md). The HTML version
