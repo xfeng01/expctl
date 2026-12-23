@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- The README and the Chinese guide are short now: what the author does, what the
+  runner does, and common questions. Everything else moved to a reference in
+  [English](docs/reference.md) and [Chinese](docs/reference.zh.md). The HTML version
+  of the guide is gone.
+
 ## 0.17.0 — 2026-12-22
 
 - Added `expctl run`, the one command that somebody needs who runs experiments for
