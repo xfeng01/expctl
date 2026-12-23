@@ -28,6 +28,9 @@ function experimentIcon(row) {
   /** @param {string} id @param {string} [color] */
   const icon = (id, color) =>
     new vscode.ThemeIcon(id, color ? new vscode.ThemeColor(color) : undefined);
+  if (model.isStuck(row)) {
+    return icon('warning', 'list.warningForeground');
+  }
   switch (row.stage) {
     case 'share':
       return icon('cloud-upload', 'charts.yellow');

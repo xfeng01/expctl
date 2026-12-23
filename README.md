@@ -33,8 +33,8 @@ Run all commands inside the target Git working tree.
 
 A request is a TOML file that pins the code, the script to run, and the
 question the run answers. Git carries it from the author to the runner and
-the results back. expctl leaves the commits and pushes to you, unless the
-repository lets it [push results](#pushing-results).
+the results back. The author writes and pushes requests; whoever has the
+machine needs a single command, `expctl run`.
 
 Once per repository:
 
@@ -54,30 +54,45 @@ expctl validate lr-sweep
 git add expctl/requests && git commit -m "Request lr-sweep" && git push
 ```
 
-Run it on the execution host:
+Run it on the execution host, in a terminal that stays open, such as `tmux`:
 
 ```bash
-git pull --ff-only
-expctl submit lr-sweep --dry-run   # preview the backend, commit, worktree, and command
-expctl submit lr-sweep
-expctl status lr-sweep --watch     # refresh until the job finishes
-expctl logs lr-sweep --follow      # optional: stream the log
-expctl collect lr-sweep            # copy logs, extract metrics, record the verdict
+expctl run
 ```
 
-Push each receipt as soon as `submit` returns, so that the author sees the job
-and no other machine submits the request again (with
-[`push_results`](#pushing-results), `submit` does this itself):
+It pulls, shows the requests that this host can run, and asks before it submits
+them. Then it pushes the receipts, waits for the jobs, and collects and pushes
+the results of each one as soon as it ends, whether it worked or not:
 
-```bash
-git add expctl/results && git commit -m "Submit lr-sweep" && git push
+```text
+TO SUBMIT (2)
+
+1. 20261222-warmup-10k  Warm up for 10k steps
+  scripts/train.slurm (slurm), up to 1 node, code main @ dd7dc66c53
+  instructions: One GPU, about 3 hours. The model has to be in the cache.
+
+2. 20261222-warmup-5k  Warm up for 5k steps
+  scripts/train.slurm (slurm), up to 1 node, code main @ dd7dc66c53
+  instructions: One GPU, about 3 hours. The model has to be in the cache.
+
+Receipts, logs, and metrics are pushed to origin/main as soon as they exist.
+Nobody reads the logs before that; --no-push keeps them here.
+
+Submit all 2 experiments? [y/N, or numbers to pick some] y
+
+12-22 19:02  20261222-warmup-10k submitted as job 53115
+12-22 19:02  20261222-warmup-5k submitted as job 53116
+12-22 19:02  pushed to origin/main (d67db4e)
+12-22 19:02  20261222-warmup-10k is RUNNING
+12-22 19:02  20261222-warmup-5k is RUNNING
+12-22 20:37  20261222-warmup-10k is FAILED after 1 h 35 min; results collected
+12-22 20:37  pushed to origin/main (0e4606e)
 ```
 
-A request counts as submitted only once its `results/<id>/receipt.json`
-exists, so a machine that has not pulled the receipt would submit the request
-a second time. A job is checked, cancelled, and collected on the machine that
-runs it; anywhere else, `expctl` says who submitted it and where to go, for
-example `george submitted job 53115 3 h ago; check it on the cluster`.
+To run only one of them, answer with its number, or name it: `expctl run
+warmup-5k`. The others keep waiting. When `run` is interrupted, the jobs go on, and
+another `expctl run` takes over.
+[Running requests](#running-requests) has the details and the single steps.
 
 Conclude:
 
@@ -99,6 +114,7 @@ EXPERIMENT ID      STATUS     NEXT
 20261011-stagger   COMPLETED  expctl collect stagger
 20261009-metric    collected  expctl report metric
 
+Submit, wait, collect, and push, all at once: expctl run
 3 reviewed experiments not shown: expctl list --status reviewed
 Every command, by workflow stage: expctl --help
 ```
@@ -123,9 +139,7 @@ Requests that belong together can be handled together:
 expctl new lr-high --from lr-sweep --title "Higher LR" --set env.LR=3e-3
 expctl set lr-high env.SEED=1      # change a request before it is submitted
 expctl pin 'lr-*'                  # the code changed before the run: pin HEAD again
-expctl submit 'lr-*'
-expctl status 'lr-*' --watch       # one table, until every job has finished
-expctl collect 'lr-*'
+expctl run 'lr-*'                  # on the execution host
 expctl close lr-old --reason "superseded by lr-sweep"   # will never be run
 ```
 
@@ -137,7 +151,7 @@ Complete command reference:
 
 ```text
 # Show every experiment that is not reviewed yet with the command it needs
-# next; several requests to submit or jobs to collect also get the --all form.
+# next.
 expctl
 
 # Initialize expctl in the current repository.
@@ -177,6 +191,11 @@ expctl validate <id>... [--json]
 # Validate every request, oldest ID first, and exit non-zero if any is
 # invalid; suitable for CI or a pre-commit hook.
 expctl validate --all [--json]
+
+# Pull, submit the requests that this host can run after asking, push the
+# receipts, wait, and collect and push each result as soon as its job ends.
+# Continues what an interrupted run or `submit` started.
+expctl run [<id>...] [-y | --yes] [--backend slurm|local] [--allow-login-node] [--no-push] [--json]
 
 # Preview or submit through the backend declared by the request.
 # --backend local runs a [slurm] request's pinned script on this host.
@@ -243,8 +262,8 @@ yourself is never skipped; if the command cannot handle it, that is an error.
 Several IDs or a pattern produce the same output as `--all`, with the requests
 handled one by one in the order given and a non-zero exit if any failed.
 
-`submit`, `status`, `logs --follow`, `cancel`, `collect`, and `clean` run on the
-Linux execution host. The other commands also work on Windows; non-following
+`run`, `submit`, `status`, `logs --follow`, `cancel`, `collect`, and `clean` run
+on the Linux execution host. The other commands also work on Windows; non-following
 `logs` works wherever its log path is available.
 
 ### Output
@@ -316,6 +335,54 @@ For SLURM, `status` falls back to `sacct` when `squeue` is unavailable. For
 local runs, it checks the recorded process identity and exit-status file. With
 `--watch`, it stops at a terminal state; redirected or `--json` watch output
 is newline-delimited JSON.
+
+### Running requests
+
+`expctl run` is all that somebody who runs experiments for others needs:
+
+- It takes every request that is waiting and can run on this host, or only the
+  ones named, as in `expctl run 'lr-*'`. Nothing is submitted before you agree,
+  to all of them or to some by their numbers; a script or a scheduled job has to
+  pass `--yes`. Requests that arrive later need another `expctl run`.
+- `git push` has to work without a password, because nobody may be there when a
+  job ends. This is checked before anything is submitted. A push that fails
+  later is tried again.
+- Failed jobs are collected and pushed like the others, so that the author sees
+  the error soon. If a job leaves nothing to collect, the receipt says why.
+- When GPUs or the node budget are taken, the request waits for them.
+- A job that SLURM may put back into the queue, for example a preempted one, is
+  only collected once it has stayed away for ten minutes.
+- It also collects jobs that you submitted before, from this checkout. Those of
+  other users are left to them unless you name them.
+- Results are pushed whatever `git.push_results` says, and nobody reads the logs
+  before that. If jobs may print secrets, use `--no-push`: `run` then works the
+  same, but receipts and results stay in the checkout.
+- The exit status is 0 when every result was collected and pushed, also of
+  failed jobs, 1 when you did not agree, and 2 when something needs a look.
+
+The same in single steps:
+
+```bash
+git pull --ff-only
+expctl submit lr-sweep --dry-run   # preview the backend, commit, worktree, and command
+expctl submit lr-sweep
+git add expctl/results && git commit -m "Submit lr-sweep" && git push
+expctl status lr-sweep --watch     # refresh until the job finishes
+expctl logs lr-sweep --follow      # optional: stream the log
+expctl collect lr-sweep            # copy logs, extract metrics, record the verdict
+git add expctl/results && git commit -m "Results for lr-sweep" && git push
+```
+
+Push the receipt as soon as `submit` returns. A request counts as submitted only
+once its `results/<id>/receipt.json` exists, so a machine that has not pulled it
+would submit the request a second time. With [`push_results`](#pushing-results),
+`submit`, `cancel`, and `collect` push by themselves. A job is checked, cancelled,
+and collected on the machine that runs it; anywhere else, `expctl` says who
+submitted it and where to go.
+
+For SLURM jobs, `collect` also records when a job started and ended, as told by
+`sacct`; local jobs record it themselves. `status`, `collect`, and the report show
+how long the job ran.
 
 ### Command notes
 
@@ -394,8 +461,8 @@ required = false
 
 #### Pushing results
 
-When other people run your requests, their receipts and results only reach you
-once they push them. Let expctl do that:
+`expctl run` always pushes receipts and results, because they only reach the
+author that way. Let the single steps do the same:
 
 ```toml
 [git]
@@ -629,14 +696,17 @@ it with SLURM manually.
 - `cancel` records the operator, time, and optional reason after the backend
   accepts the request. `clean` never removes an uncollected worktree.
 - `expctl.toml` defines repository policy and should be committed.
-- `expctl` commits and pushes only when `git.push_results` is `true`, and then
-  only the files `submit`, `cancel`, and `collect` record. It never forces a
-  push.
+- `expctl` commits and pushes only in `expctl run`, or when `git.push_results` is
+  `true`, and then only the files that `submit`, `cancel`, and `collect` record.
+  It never forces a push. `run` is also the only command that updates the
+  checkout, and only by a fast-forward.
+- `run` submits nothing without a confirmation or `--yes`, and never submits a
+  failed job again.
 
 ## VS Code
 
 With the [VS Code extension](vscode/README.md), you check the requests that you or an
-agent wrote, push them with one click, and copy the commands for whoever runs them.
+agent wrote, push them with one click, and copy the command for whoever runs them.
 When the results come back, it tells you and shows them on a page where you write the
 conclusion. Install it from the
 [Marketplace](https://marketplace.visualstudio.com/items?itemName=pride7.expctl): search

@@ -88,23 +88,14 @@ function summary(entries, t) {
 }
 
 /**
- * Everything that the person who runs these requests has to do, ready to paste.
+ * All that the person who runs these requests has to do, ready to paste.
  * @param {string[]} ids
- * @param {{ root: string, pushes: boolean }} repository `pushes` says whether
- *   expctl pushes receipts and results by itself
  * @param {import('./model').Translate} t
  */
-function runnerCommands(ids, { root, pushes }, t) {
-  const names = ids.length > 3 ? `${ids.length} experiments` : ids.map(shortName).join(', ');
-  // Without `&&`, because some of the experiments can fail while others do not.
-  /** @param {string} message */
-  const push = (message) =>
-    pushes ? '' : `; git add ${root}/results && git commit -m "${message} ${names}" && git push`;
+function runnerCommands(ids, t) {
   return [
-    `# ${t('1. Submit')}`,
-    `git pull && expctl submit ${ids.join(' ')}${push('Submit')}`,
-    `# ${t('2. When the jobs have ended, send back the results')}`,
-    `expctl collect ${ids.join(' ')}${push('Results of')}`,
+    `# ${t('In the repository, for example in tmux. Needs expctl 0.17: uv tool upgrade expctl')}`,
+    `expctl run ${ids.join(' ')}`,
   ].join('\n');
 }
 

@@ -15,14 +15,16 @@ The view opens for every folder with an `expctl.toml` in it.
    the request is validated, committed on its own, and pushed. *Push* at the top of the
    view does it for all of them. It warns when a pinned commit is on no remote branch,
    names other commits that go along, and offers to pull when the remote has moved on.
-2. **Tell the runner.** After the push, *Copy Commands for the Runner* has all that they
-   need, from submitting the jobs to sending back the results.
+2. **Tell the runner.** After the push, *Copy the Command for the Runner* has all that
+   they need: `expctl run` shows them your requests, submits them, waits, and sends back
+   the results of each job as soon as it ends.
 3. **Wait.** Experiments that somebody else has to submit or run are under *In Progress*.
-   You are notified when a job was submitted. News arrive with a fetch, so turn on
-   `git.autofetch` or use the refresh button.
-4. **Read the results.** When they arrive, press *View* in the notification to pull and see
-   them. Compare the metrics with those of other experiments, write the conclusion
-   below them, and *Save and Push*.
+   You are notified when a job was submitted, and also when one ended without results
+   that could be collected. News arrive with a fetch, so turn on `git.autofetch` or use
+   the refresh button.
+4. **Read the results.** When they arrive, press *View* in the notification to pull and
+   see them, and how long the job ran. Compare the metrics with those of other
+   experiments, write the conclusion below them, and *Save and Push*.
 
 There is more when you need it:
 
@@ -48,6 +50,7 @@ press Enter, because it takes compute.
 
 - [expctl](https://github.com/xfeng01/expctl#install) on the machine that has the
   repository, 0.16.0 or newer. If VS Code does not find it, set `expctl.path`.
+- expctl 0.17.0 or newer on the machine that runs the jobs, for `expctl run`.
 - The built-in Git extension.
 
 ## Settings

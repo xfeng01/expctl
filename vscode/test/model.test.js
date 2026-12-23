@@ -102,6 +102,33 @@ test('a request that is not valid is told apart from a job that needs a look', (
   assert.equal(model.kindOf(row('a', 'report')), 'report');
 });
 
+test('the time a job took is shown as expctl shows it', () => {
+  const ran = (/** @type {number} */ seconds) =>
+    model.ran(
+      row('a', 'report', {
+        started_at: '2026-12-22T09:00:00+00:00',
+        finished_at: new Date(Date.parse('2026-12-22T09:00:00Z') + seconds * 1000).toISOString(),
+      }),
+      t,
+    );
+  assert.deepEqual([0, 59, 60, 3600, 56160, 266400].map(ran), ['0 s', '59 s', '1 min', '1 h', '15 h 36 min', '3 days 2 h']);
+  assert.equal(model.ran(row('a', 'report', { started_at: '2026-12-22T09:00:00Z' }), t), '');
+});
+
+test('a job without results that can be collected is for the user', () => {
+  const facts = { job_id: '1', submitted_by: 'george', problem: 'no log files' };
+  for (const stage of ['elsewhere', 'pull']) {
+    const stuck = row('a', stage, facts);
+    assert.equal(model.countYours([stuck]), 1);
+    assert.equal(model.statusOf(stuck, NOW, t), 'Ended without results');
+    const kinds = model.news([row('a', 'waiting')], [stuck]).map(({ kind }) => kind);
+    assert.deepEqual(kinds, ['stuck']);
+    assert.deepEqual(model.news([stuck], [stuck]), []);
+  }
+  assert.equal(model.isStuck(row('a', 'pull', { ...facts, collected_at: '2026-12-22' })), false);
+  assert.equal(model.isStuck(row('a', 'collect', facts)), false);
+});
+
 test('success needs every task to have completed', () => {
   assert.equal(model.succeeded('COMPLETED'), true);
   assert.equal(model.succeeded('COMPLETED,FAILED'), false);
@@ -348,17 +375,9 @@ test('files are sorted into what they record', () => {
   );
   const many = ['a', 'b', 'c', 'd'].map((name) => `expctl/results/20261201-${name}/report.md`);
   assert.equal(records.commitMessage(records.entriesOf(many, 'expctl')), 'Report 4 experiments');
-  const repository = { root: 'expctl', pushes: false };
-  assert.deepEqual(records.runnerCommands(['20261201-x', '20261201-y'], repository, t).split('\n'), [
-    '# 1. Submit',
-    'git pull && expctl submit 20261201-x 20261201-y; ' +
-      'git add expctl/results && git commit -m "Submit x, y" && git push',
-    '# 2. When the jobs have ended, send back the results',
-    'expctl collect 20261201-x 20261201-y; ' +
-      'git add expctl/results && git commit -m "Results of x, y" && git push',
-  ]);
-  const [, submit, , collect] = records.runnerCommands(['x'], { ...repository, pushes: true }, t).split('\n');
-  assert.deepEqual([submit, collect], ['git pull && expctl submit x', 'expctl collect x']);
+  const [hint, command] = records.runnerCommands(['20261201-x', '20261201-y'], t).split('\n');
+  assert.match(hint, /^# /);
+  assert.equal(command, 'expctl run 20261201-x 20261201-y');
 });
 
 test('every text has a Chinese translation, and no translation is left over', () => {

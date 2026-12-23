@@ -1,4 +1,5 @@
 import datetime as dt
+import itertools
 import json
 import os
 import shutil
@@ -4575,13 +4576,13 @@ def test_overview_orders_open_experiments_by_stage_with_their_next_action(
         ("20261011-lost", "attention", "expctl status lost"),
     ]
     assert result["experiments"][0]["title"] == "probe"
-    assert result["batch"] == ["expctl submit --all", "expctl collect --all"]
+    assert result["batch"] == ["expctl run"]
     assert result["reviewed"] == 1 and result["total"] == len(rows)
 
     human = core._render_overview(result)
     assert human.startswith("OPEN EXPERIMENTS\n")
     assert "EXPERIMENT ID" in human and "NEXT" in human
-    assert "All at once: expctl submit --all, expctl collect --all" in human
+    assert "Submit, wait, collect, and push, all at once: expctl run" in human
     assert "1 reviewed experiment not shown" in human
     assert human.endswith("expctl --help")
 
@@ -4681,7 +4682,7 @@ def test_help_groups_every_command_by_workflow_stage(
         if isinstance(action, core.argparse._SubParsersAction)
     ).choices
     assert sorted(grouped) == sorted(subcommands)
-    assert grouped[:5] == ["new", "submit", "status", "collect", "report"]
+    assert grouped[:3] == ["new", "run", "report"]
 
     with pytest.raises(SystemExit):
         parser.parse_args(["--help"])
@@ -5399,7 +5400,9 @@ def test_push_results_retries_when_someone_pushes_first(
     _record(runner, EXAMPLE_ID)
     fetch, fetches = core._fetch_upstream, []
 
-    def fetch_then_lose_the_race(repo: Path, upstream: core.Upstream) -> str:
+    def fetch_then_lose_the_race(
+        repo: Path, upstream: core.Upstream, **options: Any
+    ) -> str:
         base = fetch(repo, upstream)
         if not fetches:
             _author_pushes(author, "train.py", "value = 2\n")
@@ -5500,7 +5503,7 @@ def test_a_push_the_remote_refuses_is_not_repeated(
     monkeypatch.setattr(
         core,
         "_fetch_upstream",
-        lambda *args: fetches.append(1) or fetch(*args),
+        lambda *args, **options: fetches.append(1) or fetch(*args),
     )
 
     with pytest.raises(ExpctlError, match="protected branch"):
@@ -5821,3 +5824,600 @@ def test_elapsed_time_is_rounded_for_reading() -> None:
         ({"days": 3}, "3 days"),
     ):
         assert core._elapsed(now - dt.timedelta(**spent)) == shown
+
+
+FAKE_SLURM = """\
+#!/usr/bin/env python3
+# Enough of sbatch, squeue, and sacct to run one script per job on this host.
+import json, os, subprocess, sys, time
+from pathlib import Path
+
+jobs = Path(os.environ["FAKE_SLURM"])
+name, args = Path(sys.argv[0]).name, sys.argv[1:]
+if name == "sbatch":
+    job = str(100 + len(list(jobs.glob("*.json"))))
+    record = jobs / f"{job}.json"
+    record.write_text(json.dumps({"start": int(time.time())}))
+    exports = next(a for a in args if a.startswith("--export=")).split("=", 1)[1]
+    env = {**os.environ, **dict(e.split("=", 1) for e in exports.split(",")[1:])}
+    Path("logs").mkdir(exist_ok=True)
+    runner = (
+        "import json, subprocess, sys, time\\n"
+        "code = subprocess.run(['bash', sys.argv[2]]).returncode\\n"
+        "record = json.load(open(sys.argv[1]))\\n"
+        "record.update(end=int(time.time()) + 95 * 60, code=code)\\n"
+        "open(sys.argv[1], 'w').write(json.dumps(record))\\n"
+    )
+    with open(f"logs/example-{job}_0.out", "w") as log:
+        subprocess.Popen(
+            [sys.executable, "-c", runner, str(record), args[-1]],
+            env=env, stdout=log, stderr=log, stdin=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    print(job)
+elif "-u" not in args:
+    for job in args[args.index("-j") + 1].split(","):
+        try:
+            record = json.loads((jobs / f"{job}.json").read_text())
+        except ValueError:  # being written
+            record = {}
+        if name == "squeue" and "end" not in record:
+            print(f"{job}|RUNNING|None")
+        if name == "sacct" and "end" in record:
+            state = "FAILED" if record["code"] else "COMPLETED"
+            times = f"{record['start']}|{record['end']}"
+            assert os.environ["SLURM_TIME_FORMAT"] == "%s"
+            print(f"{job}|{state}|{record['code']}:0|{times}")
+            print(f"{job}.batch|{state}|{record['code']}:0|{times}")
+"""
+
+
+@pytest.fixture
+def fake_slurm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    tools, jobs = tmp_path / "slurm-bin", tmp_path / "slurm-jobs"
+    tools.mkdir()
+    jobs.mkdir()
+    for name in ("sbatch", "squeue", "sacct"):
+        (tools / name).write_text(FAKE_SLURM, encoding="utf-8")
+        (tools / name).chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tools}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("FAKE_SLURM", str(jobs))
+    return jobs
+
+
+def _author_requests(author: Path, script: str, *names: str) -> None:
+    """Commit a job script and push one request for each name."""
+    path = author / "scripts" / "sweep.slurm"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(
+        "#!/bin/bash\n#SBATCH -p example-partition\n#SBATCH --nodes=1\n"
+        "#SBATCH -o logs/example-%j_0.out\n" + script,
+        encoding="utf-8",
+        newline="\n",
+    )
+    commit = _commit_all(author, "job script")
+    for name in names:
+        text = EXAMPLE_REQUEST.replace(EXAMPLE_ID, f"20260102-{name}")
+        text = text.replace(ZERO_COMMIT, commit).replace("myproject-example", name)
+        text = text.replace('NUM_SAMPLES = "256"', f'NAME = "{name}"')
+        text += '\n[notes]\ninstructions = "Needs the big nodes."\n'
+        (author / "expctl" / "requests" / f"20260102-{name}.toml").write_text(
+            text, encoding="utf-8"
+        )
+    _commit_all(author, "requests")
+    _git(author, "push", "-q", "origin", "main")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="jobs run on Linux only")
+def test_run_takes_requests_from_the_author_and_returns_their_results(
+    handoff: tuple[Path, Path],
+    fake_slurm: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    author, runner = handoff
+    script = 'echo "gen_ppl: 3.5"\n[ "$NAME" != bad ] || { echo oops; exit 3; }\n'
+    _author_requests(author, script, "good", "bad")
+    monkeypatch.chdir(runner)
+    monkeypatch.setattr(core, "RUN_POLL_SECONDS", (0.1, 0.1))
+
+    # Neither the new requests nor their names are known here before the pull.
+    assert core.main(["run", "good", "bad", "--yes"]) == 0
+
+    captured = capsys.readouterr()
+    result = json.loads(captured.out)
+    assert result["submitted"] == ["20260102-good", "20260102-bad"]
+    assert {row["experiment_id"]: row["state"] for row in result["collected"]} == {
+        "20260102-good": "COMPLETED",
+        "20260102-bad": "FAILED",
+    }
+    assert (result["failed"], result["pushed"]) == ([], True)
+    assert "instructions: Needs the big nodes." in captured.err
+    assert "20260102-good is COMPLETED after 1 h 35 min" in captured.err
+
+    # The author knows of the submission before the results, and of a failure
+    # as much as of a success.
+    _git(author, "pull", "-q", "--ff-only")
+    subjects = _git(author, "log", "--format=%s", "--reverse", "-3").splitlines()
+    assert subjects[0] == "expctl: submit 2 experiments"
+    assert sorted(subjects[1:]) == [
+        "expctl: collect 20260102-bad",
+        "expctl: collect 20260102-good",
+    ]
+    config = load_config(author)
+    rows = {row["id"]: row for row in core.overview(author, config)["experiments"]}
+    assert rows["20260102-bad"]["execution"] == "FAILED"
+    assert core._ran(rows["20260102-good"]) == "1 h 35 min"
+    log = author / "expctl/results/20260102-bad/logs/example-101_0.out"
+    assert "oops" in log.read_text(encoding="utf-8")
+
+    # Nothing is left, and the checkout keeps following the author's.
+    assert core.main(["run", "good"]) == 0
+    assert "20260102-good is collected; nothing to run" in capsys.readouterr().err
+    _author_requests(author, "true\n", "next")
+    assert core.main(["run", "--yes"]) == 2  # the first request is not valid
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["submitted"] == ["20260102-next"]
+    assert f"{EXAMPLE_ID}  " in captured.err
+
+
+@pytest.mark.skipif(os.name != "posix", reason="jobs run on Linux only")
+def test_run_continues_after_an_interruption_and_waits_for_gpus(
+    handoff: tuple[Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    author, runner = handoff
+    done = tmp_path / "done"
+    script = f"for _ in $(seq 600); do [ -e '{done}' ] && break; sleep 0.1; done\n"
+    _author_requests(author, f"#SBATCH --gres=gpu:1\n{script}", "one", "two")
+    _git(runner, "pull", "-q", "--ff-only")
+    monkeypatch.chdir(runner)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "7")
+    monkeypatch.setattr(core, "RUN_POLL_SECONDS", (0.1, 0.1))
+    assert core.main(["submit", "one", "--backend", "local", "--no-push"]) == 0
+    capsys.readouterr()
+    submit_request, attempts = core.submit_request, []
+
+    def submit(*args: Any, **options: Any) -> dict[str, Any]:
+        if not options["dry_run"]:
+            attempts.append(args[2])
+            if len(attempts) == 3:
+                done.touch()  # the first job ends, and its GPU is free again
+        return submit_request(*args, **options)
+
+    monkeypatch.setattr(core, "submit_request", submit)
+
+    assert core.main(["run", "one", "two", "--backend", "local", "--yes"]) == 0
+
+    captured = capsys.readouterr()
+    result = json.loads(captured.out)
+    assert result["submitted"] == ["20260102-two"]
+    assert "SUBMITTED BEFORE, TO COLLECT" in captured.err
+    assert set(attempts) == {"20260102-two"}
+    assert captured.err.count("20260102-two waits: the job needs 1 GPU(s)") == 1
+    # The receipt of the first job was not pushed when it was submitted.
+    assert "expctl: submit 20260102-one" in _git(runner, "log", "--format=%s")
+
+
+class _Clock:
+    """Time that passes only while `run` sleeps."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+        self.slept: list[float] = []
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        assert len(self.slept) < 500, "expctl run does not end"
+        self.slept.append(seconds)
+        self.now += seconds
+
+
+@pytest.fixture
+def running(
+    handoff: tuple[Path, Path], push_lock: None, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Path, _Clock]:
+    """A runner's checkout with job 42 submitted for the example request."""
+    _, runner = handoff
+    clock = _Clock()
+    monkeypatch.setattr(core, "time", clock)
+    monkeypatch.chdir(runner)
+    monkeypatch.setattr(core.shutil, "which", lambda name: f"/usr/bin/{name}")
+    _record(runner, EXAMPLE_ID)
+    return runner, clock
+
+
+def _slurm_answers(
+    monkeypatch: pytest.MonkeyPatch, *answers: tuple[str | None, str]
+) -> None:
+    """Let each look at job 42 find the next (queue, accounting) state."""
+    left = list(answers)
+    current = [left[0]]
+
+    def queue(repo: Path, job_ids: list[str]) -> list[dict[str, str]]:
+        if job_ids:
+            current[0] = left.pop(0) if len(left) > 1 else left[0]
+        state = current[0][0]
+        if state == "ERROR":
+            raise core.ExpctlTryLater("squeue: timed out")
+        return [{"job": "42", "state": state, "reason": ""}] if state else []
+
+    monkeypatch.setattr(core, "_queue_statuses", queue)
+    monkeypatch.setattr(core, "_queue_status", lambda *args: [])
+    monkeypatch.setattr(
+        core,
+        "_scheduler_status",
+        lambda *args: {"state": current[0][1], "jobs": []},
+    )
+
+
+def _collects(monkeypatch: pytest.MonkeyPatch, clock: _Clock) -> list[float]:
+    """Collect without a worktree; returns when that happened."""
+    times: list[float] = []
+
+    def collect(repo: Path, config: Config, experiment_id: str) -> dict[str, Any]:
+        times.append(clock.now - 1000)
+        scheduler = core._scheduler_status(repo, "42")
+        collection = {"scheduler": scheduler, "missing_metrics": []}
+        _record(repo, experiment_id, status="collected", collection=collection)
+        return collection
+
+    monkeypatch.setattr(core, "collect_request", collect)
+    return times
+
+
+def test_run_does_not_mistake_a_requeued_job_for_a_finished_one(
+    running: tuple[Path, _Clock],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _, clock = running
+    _slurm_answers(
+        monkeypatch,
+        ("RUNNING", ""),
+        (None, "PREEMPTED"),  # on its way back into the queue
+        ("ERROR", "COMPLETED"),  # nobody knows
+        ("PENDING", ""),
+        ("RUNNING", ""),
+        (None, "RUNNING"),  # accounting lags behind
+        (None, "COMPLETED"),
+    )
+    times = _collects(monkeypatch, clock)
+
+    assert core.main(["run"]) == 0
+
+    captured = capsys.readouterr()
+    assert times == [60.0]
+    assert json.loads(captured.out)["collected"][0]["state"] == "COMPLETED"
+    diary = [line[13:] for line in captured.err.splitlines() if EXAMPLE_ID in line]
+    assert [line for line in diary if " is " in line] == [
+        f"{EXAMPLE_ID} is RUNNING",
+        f"{EXAMPLE_ID} is PENDING",
+        f"{EXAMPLE_ID} is RUNNING",
+        f"{EXAMPLE_ID} is COMPLETED; results collected",
+    ]
+    assert "SLURM does not answer, still waiting: squeue: timed out" in captured.err
+
+
+@pytest.mark.parametrize("state", ["PREEMPTED", "UNKNOWN"])
+def test_run_collects_a_job_that_stays_away(
+    running: tuple[Path, _Clock], monkeypatch: pytest.MonkeyPatch, state: str
+) -> None:
+    _, clock = running
+    _slurm_answers(monkeypatch, (None, state))
+    times = _collects(monkeypatch, clock)
+
+    assert core.main(["run"]) == 0
+
+    assert times == [pytest.approx(core.RUN_SETTLE_SECONDS, abs=60)]
+
+
+def test_run_tells_the_author_about_results_it_cannot_collect(
+    running: tuple[Path, _Clock],
+    handoff: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    author, _ = handoff
+    _slurm_answers(monkeypatch, (None, "FAILED"))
+    attempts: list[str] = []
+
+    def fail(repo: Path, config: Config, experiment_id: str) -> None:
+        attempts.append(experiment_id)
+        raise ExpctlError("no log files match logs/x")
+
+    monkeypatch.setattr(core, "collect_request", fail)
+
+    assert core.main(["run"]) == 2
+
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["failed"] == [
+        {"experiment_id": EXAMPLE_ID, "error": "no log files match logs/x"}
+    ]
+    assert len(attempts) > 5  # the files may only be late
+    assert captured.err.count("cannot be collected yet") == 1
+    _git(author, "pull", "-q", "--ff-only")
+    monkeypatch.setattr(core.shutil, "which", lambda name: None)
+    row = core.overview(author, load_config(author))["experiments"][0]
+    assert (row["stage"], row["problem"]) == ("elsewhere", "no log files match logs/x")
+    assert row["next"].startswith("Job 42 ended, but its results could not be coll")
+
+
+def test_run_keeps_trying_to_push(
+    running: tuple[Path, _Clock],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    runner, clock = running
+    _slurm_answers(monkeypatch, ("RUNNING", ""), (None, "COMPLETED"))
+    _collects(monkeypatch, clock)
+    push = core.push_results
+    tried: list[float] = []
+
+    def flaky(*args: Any, **options: Any) -> dict[str, Any] | None:
+        tried.append(clock.now - 1000)
+        if len(tried) < 5:
+            raise ExpctlError("no route to host")
+        return push(*args, **options)
+
+    monkeypatch.setattr(core, "push_results", flaky)
+
+    assert core.main(["run"]) == 0
+
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["pushed"] is True
+    assert captured.err.count("no route to host") == 1
+    waits = [later - earlier for earlier, later in itertools.pairwise(tried)]
+    assert waits[-1] > waits[-2] > 60
+    assert _git(runner, "status", "--porcelain") == ""
+
+    # A push that can never work does not keep the command running forever.
+    _record(runner, EXAMPLE_ID)
+
+    def never(*args: Any, **options: Any) -> None:
+        raise ExpctlError("permission denied")
+
+    monkeypatch.setattr(core, "push_results", never)
+    monkeypatch.setattr(core, "RUN_PUSH_PATIENCE", 3600.0)
+    assert core.main(["run"]) == 2
+
+
+def test_run_asks_before_it_submits(
+    handoff: tuple[Path, Path],
+    push_lock: None,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    author, runner = handoff
+    _author_requests(author, "true\n", "ready", "a", "b")
+    monkeypatch.chdir(runner)
+    monkeypatch.setattr(core.shutil, "which", lambda name: f"/usr/bin/{name}")
+    asked: list[str] = []
+
+    class Terminal:
+        def __init__(self, answer: str) -> None:
+            self.answer = answer
+
+        def isatty(self) -> bool:
+            return bool(self.answer)
+
+        def readline(self) -> str:
+            asked.append(self.answer)
+            return self.answer
+
+    started: list[dict[str, Any]] = []
+
+    class Started:
+        def __init__(self, repo: Path, config: Config, **options: Any) -> None:
+            started.append(options)
+
+        def finish(self) -> dict[str, Any]:
+            return {"submitted": [], "collected": [], "failed": [], "pushed": True}
+
+    monkeypatch.setattr(core, "ExperimentRun", Started)
+
+    monkeypatch.setattr(core.sys, "stdin", Terminal(""))
+    assert core.main(["run", "ready"]) == 2
+    captured = capsys.readouterr()
+    assert "confirm with expctl run --yes" in captured.err
+    assert "20260102-ready  Example sweep" in captured.err
+    assert "scripts/sweep.slurm (slurm), up to 4 nodes, code main @" in captured.err
+    assert "are pushed to origin/main" in captured.err
+
+    monkeypatch.setattr(core.sys, "stdin", Terminal("\n"))
+    assert core.main(["run", "ready"]) == 1
+    assert started == []
+    monkeypatch.setattr(core.sys, "stdin", Terminal("y\n"))
+    assert core.main(["run", "ready"]) == 0
+    assert core.main(["run", "ready", "--yes", "--no-push"]) == 0
+    assert asked == ["\n", "y\n"]
+    assert [options["push"] for options in started] == [True, False]
+    assert started[0]["waiting"] == ["20260102-ready"]
+
+    # Several are numbered, so that one of them can be picked.
+    capsys.readouterr()
+    for answer, chosen in [
+        ("2", ["b"]),
+        ("3, 1", ["a", "ready"]),
+        ("yes", ["a", "b", "ready"]),
+        ("4", []),
+        ("1 b", []),
+        ("0", []),
+        ("n", []),
+    ]:
+        started.clear()
+        monkeypatch.setattr(core.sys, "stdin", Terminal(f"{answer}\n"))
+        assert core.main(["run", "20260102-*"]) == (0 if chosen else 1)
+        waiting = [name for options in started for name in options["waiting"]]
+        assert waiting == [f"20260102-{name}" for name in chosen]
+        captured = capsys.readouterr()
+        assert "2. 20260102-b  Example sweep" in captured.err
+        assert "Submit all 3 experiments? [y/N, or numbers" in captured.err
+        hint = not chosen and answer != "n"
+        assert ("numbers from 1 to 3" in captured.err) == hint
+
+
+def test_run_leaves_alone_what_belongs_to_another_machine(
+    handoff: tuple[Path, Path],
+    push_lock: None,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    author, runner = handoff
+    _author_requests(author, "true\n", "ready")
+    monkeypatch.chdir(runner)
+    monkeypatch.setattr(core.shutil, "which", lambda name: None)
+
+    assert core.main(["run", "ready"]) == 2
+    assert "it has to be handled on the cluster" in capsys.readouterr().err
+    assert core.main(["run", "2026*-ready"]) == 2
+    assert core.main(["run"]) == 2  # because of the example, which is not valid
+    assert "1 experiment to be handled on the cluster" in capsys.readouterr().err
+    _git(runner, "checkout", "-q", "--detach")
+    assert core.main(["run"]) == 2
+    assert "no branch is checked out" in capsys.readouterr().err
+    monkeypatch.setattr(core, "fcntl", None)
+    assert core.main(["run"]) == 2
+    assert "works on the Linux host" in capsys.readouterr().err
+
+
+def test_run_leaves_the_jobs_of_others_to_them(
+    running: tuple[Path, _Clock],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    runner, clock = running
+    _slurm_answers(monkeypatch, (None, "COMPLETED"))
+    times = _collects(monkeypatch, clock)
+    monkeypatch.setattr(core.getpass, "getuser", lambda: "runner")
+
+    _record(runner, EXAMPLE_ID, submitted_by="george", worktree=str(runner))
+    assert core.main(["run", "--no-push"]) == 0
+    err = capsys.readouterr().err
+    assert "1 experiment to be handled where george submitted it" in err
+    assert "No request to submit here, and no job to collect." in err
+    # On another cluster, not even somebody with the same name can collect it.
+    _record(runner, EXAMPLE_ID, submitted_by="runner", worktree="/no/such/place")
+    assert core.main(["run", "--no-push"]) == 0
+    assert core.main(["run", "example", "--no-push"]) == 2
+    assert "has to be handled where runner submitted it" in capsys.readouterr().err
+    assert times == []
+
+    _record(runner, EXAMPLE_ID, submitted_by="george", worktree=str(runner))
+    assert core.main(["run", "example", "--no-push"]) == 0
+    assert len(times) == 1
+
+
+def test_run_checks_that_it_can_push_before_it_submits(
+    running: tuple[Path, _Clock],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    runner, clock = running
+    times = _collects(monkeypatch, clock)
+    _slurm_answers(monkeypatch, (None, "COMPLETED"))
+    _git(runner, "config", "remote.origin.pushurl", "../read-only.git")
+
+    assert core.main(["run", "--yes"]) == 2
+
+    err = capsys.readouterr().err
+    assert "results could not be pushed to origin/main" in err
+    assert "without a password" in err
+    assert "--no-push" in err
+    assert times == []
+
+
+def test_run_notices_what_others_did_in_the_meantime(
+    running: tuple[Path, _Clock],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    runner, _ = running
+    config = load_config(runner)
+    _slurm_answers(monkeypatch, (None, "COMPLETED"))
+
+    def collected_first(repo: Path, config: Config, experiment_id: str) -> None:
+        _record(repo, experiment_id, status="collected")
+        raise ExpctlError("results have already been collected")
+
+    monkeypatch.setattr(core, "collect_request", collected_first)
+    run = core.ExperimentRun(
+        runner, config, waiting=[EXAMPLE_ID], following=[EXAMPLE_ID], push=False
+    )
+
+    result = run.finish()
+
+    assert (result["submitted"], result["failed"]) == ([], [])
+    err = capsys.readouterr().err
+    assert err.count("was taken care of by another command") >= 1
+    assert "cannot be collected" not in err
+
+
+def test_run_does_not_merge_into_other_work(
+    handoff: tuple[Path, Path],
+    push_lock: None,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    author, runner = handoff
+    _author_pushes(author, "train.py", "value = 2\n")
+    (runner / "local.txt").write_text("mine\n", encoding="utf-8")
+    head = _commit_all(runner, "local work")
+    monkeypatch.chdir(runner)
+
+    assert core.main(["run"]) == 2
+
+    assert "cannot be updated to origin/main" in capsys.readouterr().err
+    assert _git(runner, "rev-parse", "HEAD") == head
+
+
+def test_accounting_tells_when_a_job_started_and_ended(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    answers: list[str] = []
+
+    def fake_run(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        assert kwargs["env"]["SLURM_TIME_FORMAT"] == "%s"
+        return subprocess.CompletedProcess(args, 0, "\n".join(answers), "")
+
+    monkeypatch.setattr(core, "_run", fake_run)
+
+    def status(*lines: str) -> dict[str, Any]:
+        answers[:] = lines
+        return core._scheduler_status(tmp_path, "7")
+
+    done = status(
+        "7_0|COMPLETED|0:0|1000|4600",
+        "7_0.batch|COMPLETED|0:0|1|99999",
+        "7_1|FAILED|1:0|1600|7300",
+    )
+    assert done["started_at"] == "1970-01-01T00:16:40+00:00"
+    assert core._ran(done) == "1 h 45 min"
+    unfinished = status("7_0|COMPLETED|0:0|1000|4600", "7_1|RUNNING|0:0|1600|Unknown")
+    assert "started_at" in unfinished and "finished_at" not in unfinished
+    assert core._ran(unfinished) is None
+    # Older versions print local time whatever the format, or nothing at all.
+    local = status("7|COMPLETED|0:0|2026-01-02T03:04:05|2026-01-02T03:04:45")
+    assert core._ran(local) == "40 s"
+    assert "started_at" not in status("7|CANCELLED|0:0|None|2026-01-02T03:04:45")
+    assert status("7|COMPLETED|0:0") == {
+        "state": "COMPLETED",
+        "jobs": [{"job_id": "7", "state": "COMPLETED", "exit_code": "0:0"}],
+    }
+
+
+def test_durations_are_rounded_for_reading() -> None:
+    shown = [core._duration(value) for value in (0, 59, 60, 3599, 3600, 56160, 266400)]
+    assert shown == [
+        "0 s",
+        "59 s",
+        "1 min",
+        "59 min",
+        "1 h",
+        "15 h 36 min",
+        "3 days 2 h",
+    ]

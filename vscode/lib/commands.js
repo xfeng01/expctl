@@ -239,7 +239,7 @@ function registerCommands(repositories, log, page, tree, extensionUri) {
   onExperiments('close', thenRefresh(close));
   onExperiments('reopen', thenRefresh((repository, ids) => repository.json('close', ...ids, '--undo')));
   onExperiments('pin', thenRefresh((repository, ids) => allowingDirty(repository, ['pin', ...ids, '--json'])));
-  onExperiments('copyCommands', copyCommands);
+  onExperiments('copyCommands', (_, ids) => copyCommands(ids));
   onExperiment('report', (repository, id) => page.write(repository, id));
   register('saveReport', async (/** @type {ExperimentNode} */ { repository, row }, /** @type {string} */ conclusion) => {
     // With `=`, because a text can start with a dash.

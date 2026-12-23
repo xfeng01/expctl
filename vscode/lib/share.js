@@ -232,16 +232,14 @@ async function announce(repository, upstream, requests) {
     void vscode.window.showInformationMessage(text);
     return;
   }
-  if (await vscode.window.showInformationMessage(text, t('Copy Commands for the Runner'))) {
-    await copyCommands(repository, requests);
+  if (await vscode.window.showInformationMessage(text, t('Copy the Command for the Runner'))) {
+    await copyCommands(requests);
   }
 }
 
-/** @param {Repository} repository @param {string[]} ids */
-async function copyCommands(repository, ids) {
-  const { root, overview } = repository;
-  const commands = runnerCommands(ids, { root, pushes: overview?.push_results ?? false }, t);
-  await vscode.env.clipboard.writeText(commands);
+/** @param {string[]} ids */
+async function copyCommands(ids) {
+  await vscode.env.clipboard.writeText(runnerCommands(ids, t));
   void vscode.window.showInformationMessage(
     t('Copied. Send it to the runner: it submits the jobs and sends back the results.'),
   );

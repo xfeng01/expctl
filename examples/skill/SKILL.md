@@ -39,6 +39,14 @@ weaken the repository's own cluster and branch rules here.
   an ad hoc `sbatch` or direct script invocation. Only pass `--backend local`
   when the operator asks for a `[slurm]` request to run on this host instead
   of the cluster, and report its warnings before starting.
+- To do the runner's whole part, use `expctl run <id>...`: it pulls, submits,
+  waits, and collects and pushes each result. It needs the same explicit
+  request as `submit`, for the requests it names; show the operator what it
+  lists, and pass `--yes` only after they agreed to exactly those. Name the
+  requests instead of running all, start it in `tmux` or another session that
+  outlives yours, and do not run `submit` or `collect` for them at the same time.
+  It pushes logs that nobody has read; see the last rule below. Without
+  permission to push, add `--no-push`.
 - To check a submitted run, use `expctl status <id>` or `--watch`; use
   `expctl logs <id> --tail 100` for evidence and `--follow` only when ongoing
   monitoring is requested. Report execution state factually; do not collect
@@ -83,14 +91,16 @@ weaken the repository's own cluster and branch rules here.
   login node, report it and offer the cluster submission or an allocation
   instead; only the operator can decide this host is meant to run jobs.
 - When `submit` refuses because too few GPUs are free, report which jobs hold
-  them. Do not poll and resubmit until they finish unless the operator asks.
+  them. Do not poll and resubmit until they finish; if the operator wants the
+  request to wait for them, that is what `expctl run <id>` does.
 - Do not retry a failed or preempted job automatically. Collect the evidence
   and request a new ID or an explicit rerun decision.
 - Preparing result files does not authorize committing, pushing, merging, or
   updating the scientific journal. Perform those actions only when requested.
-  The exception is `push_results = true` under `[git]` in `expctl.toml`: the
-  repository then has `submit`, `cancel`, and `collect` push the receipt, logs,
-  and metrics themselves. Report a warning that a push failed, but do not submit
+  There are two exceptions, which push the receipt, logs, and metrics, and
+  nothing else: an `expctl run` that the operator asked for, and, with
+  `push_results = true` under `[git]` in `expctl.toml`, `submit`, `cancel`, and
+  `collect`. Report a warning that a push failed, but do not submit
   the experiment again because of it. Pass `--no-push` when the operator does
   not want results pushed or a log may contain sensitive output.
 

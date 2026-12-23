@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- Added `expctl run`, the one command that somebody needs who runs experiments for
+  others. It pulls, shows the requests that this host can run and asks which of them
+  to submit, pushes the receipts at once, waits, and collects and pushes the
+  results of each job as soon as it ends, also of failed ones. Requests wait for
+  busy GPUs and nodes, failed pushes are tried again, and after an interruption
+  another `expctl run` continues. It pushes whatever `git.push_results` says;
+  `--no-push` keeps the results in the checkout. Without a terminal it needs
+  `--yes`.
+- Collecting records when the job started and ended. `status`, `collect`, and the
+  report show how long it ran, and the JSON of the overview has `started_at` and
+  `finished_at`.
+- When `run` cannot collect the results of a job that ended, the receipt says why,
+  and the author sees it in the overview, in its JSON as `problem`.
+- The overview suggests `expctl run` instead of `submit --all` and `collect --all`;
+  its JSON has `["expctl run"]` in `batch` for that. `expctl --help` starts with the
+  commands of the handoff: `new`, `run`, and `report`.
+- VS Code extension 0.3.0 copies `expctl run` for the runner, who needs this version,
+  instead of a list of commands. It shows how long a job ran, and tells when one
+  ended without results that could be collected.
 - The VS Code extension is in the
   [Marketplace](https://marketplace.visualstudio.com/items?itemName=pride7.expctl) as
   `pride7.expctl`. VS Code takes it for another extension than `xfeng01.expctl`,

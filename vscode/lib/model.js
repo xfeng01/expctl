@@ -18,6 +18,9 @@
  * @property {string} [host]
  * @property {string} [collected_at]
  * @property {string} [execution]
+ * @property {string} [started_at]
+ * @property {string} [finished_at]
+ * @property {string} [problem] why the results of an ended job could not be collected
  *
  * @typedef {object} Overview
  * @property {Experiment[]} experiments
@@ -27,16 +30,27 @@
  * @property {string | null} [upstream]
  * @property {number} [behind]
  * @property {string} [root]
- * @property {boolean} [push_results] whether submit and collect push by themselves
  *
  * @typedef {(message: string, ...args: (string | number)[]) => string} Translate
  */
 
+/** Whether the runner's job ended, but without results that could be collected. @param {Experiment} row */
+function isStuck(row) {
+  return Boolean(row.problem) && ['elsewhere', 'pull'].includes(row.stage) && !row.collected_at;
+}
+
 /** Stages in which somebody else has to act, or nobody. */
 const NOT_YOURS = new Set(['running', 'waiting', 'elsewhere']);
 
-/** Results on the remote are for the user; that a job was submitted is only good to know. @param {Experiment} row */
+/**
+ * Results on the remote are for the user, and so is a job that will not have
+ * any; that a job was submitted is only good to know.
+ * @param {Experiment} row
+ */
 function isYours(row) {
+  if (isStuck(row)) {
+    return true;
+  }
   return !NOT_YOURS.has(row.stage) && !(row.stage === 'pull' && row.job_id && !row.collected_at);
 }
 
@@ -110,6 +124,24 @@ function ago(since, now, t) {
   return time && (Date.parse(since ?? '') > now - 60_000 ? t('just now') : t('{0} ago', time));
 }
 
+/** How long the job ran, if that is on record. @param {Experiment} row @param {Translate} t */
+function ran(row, t) {
+  const seconds = (Date.parse(row.finished_at ?? '') - Date.parse(row.started_at ?? '')) / 1000;
+  if (!(seconds >= 0)) {
+    return '';
+  }
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) {
+    return minutes ? t('{0} min', minutes) : t('{0} s', Math.floor(seconds));
+  }
+  const hours = Math.floor(minutes / 60);
+  /** @param {(string | false)[]} parts */
+  const both = (...parts) => parts.filter(Boolean).join(' ');
+  return hours < 48
+    ? both(t('{0} h', hours), minutes % 60 > 0 && t('{0} min', minutes % 60))
+    : both(t('{0} days', Math.floor(hours / 24)), hours % 24 > 0 && t('{0} h', hours % 24));
+}
+
 /** @param {(string | undefined)[]} parts */
 function join(...parts) {
   return parts.filter(Boolean).join(' · ');
@@ -159,6 +191,9 @@ function submitted(row, now, t) {
  * @param {Translate} t
  */
 function statusOf(row, now, t) {
+  if (isStuck(row)) {
+    return t('Ended without results');
+  }
   switch (kindOf(row)) {
     case 'share':
       return t('Not pushed yet');
@@ -243,7 +278,7 @@ function progressOf(row) {
  * no difference whether it was pulled or is still on the remote.
  * @param {Experiment[]} before
  * @param {Experiment[]} after
- * @returns {{ kind: 'submitted' | 'finished' | 'results', rows: Experiment[] }[]}
+ * @returns {{ kind: 'submitted' | 'finished' | 'results' | 'stuck', rows: Experiment[] }[]}
  */
 function news(before, after) {
   const known = new Map(before.map((row) => [row.id, row]));
@@ -263,12 +298,13 @@ function news(before, after) {
         !['collect', 'running'].includes(from.stage),
     );
   return [
-    { kind: /** @type {const} */ ('submitted'), rows: reached(1) },
+    { kind: /** @type {const} */ ('submitted'), rows: reached(1).filter((row) => !isStuck(row)) },
     {
       kind: /** @type {const} */ ('finished'),
       rows: rows((row, from) => row.stage === 'collect' && from.stage === 'running'),
     },
     { kind: /** @type {const} */ ('results'), rows: reached(2) },
+    { kind: /** @type {const} */ ('stuck'), rows: rows((row, from) => isStuck(row) && !isStuck(from)) },
   ].filter(({ rows }) => rows.length > 0);
 }
 
@@ -461,11 +497,13 @@ module.exports = {
   findKey,
   formatMetric,
   groupExperiments,
+  isStuck,
   kindOf,
   locateProblems,
   metricsTable,
   news,
   outcome,
+  ran,
   shortName,
   statusOf,
   stepsOf,

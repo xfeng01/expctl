@@ -293,7 +293,7 @@
 
 <div class="page">
   <header>
-    <p class="eyebrow">expctl · v0.10.2 · 异步实验交接</p>
+    <p class="eyebrow">expctl · 异步实验交接</p>
     <h1>expctl 中文使用指南</h1>
     <p class="lede">
       expctl 用 Git 仓库中的请求、回执和结果文件交接异步实验。实验设计者与集群操作者不必同时在线，也能确认运行了哪一版代码、使用了哪些参数，并追溯结果来源。
@@ -306,12 +306,12 @@
       </div>
       <div class="step">
         <div class="who">跑实验的人</div>
-        <div class="what">验证请求并启动执行后端</div>
+        <div class="what"><code>expctl run</code>：确认并提交作业</div>
         <div class="file">生成回执 <code>receipt.json</code></div>
       </div>
       <div class="step">
         <div class="who">跑实验的人</div>
-        <div class="what">收集日志和指标</div>
+        <div class="what">同一条命令继续收集并推送日志和指标</div>
         <div class="file"><code>expctl/results/&lt;id&gt;/</code></div>
       </div>
       <div class="step">
@@ -360,7 +360,7 @@ expctl/
     <p>随后编辑 <code>expctl.toml</code>，确认共享运行时目录和 worktree 位置；使用 SLURM 时还要确认脚本策略和节点上限。</p>
     <p>若修改 <code>paths.root</code>，再次运行 <code>expctl init</code> 会在新位置补齐目录，但不会移动或删除旧目录。将配置、请求、模板和结果元数据纳入版本控制；不要提交数据集、模型权重、缓存或密钥。</p>
     <p><code>expctl doctor</code> 分别报告仓库、local 和 SLURM 是否可用；local 部分还会检查本机是否像 SLURM 登录节点，并列出本机 GPU 及其占用情况。默认只有仓库检查影响退出码；<code>--backend local</code> 或 <code>--backend slurm</code> 会要求对应后端可用。旧的 <code>--cluster</code> 等价于 <code>--backend slurm</code>。</p>
-    <div class="note"><p>expctl 默认只读写文件，不会自动执行 <code>git add</code>、<code>git commit</code> 或 <code>git push</code>；只有把 <code>git.push_results</code> 设为 <code>true</code>，它才会提交并推送自己记录的结果文件（见<a href="#push-results">自动推送结果</a>）。</p></div>
+    <div class="note"><p>expctl 默认只读写文件，不会自动执行 <code>git add</code>、<code>git commit</code> 或 <code>git push</code>；只有 <code>expctl run</code>，或把 <code>git.push_results</code> 设为 <code>true</code>，它才会提交并推送自己记录的结果文件（见<a href="#push-results">自动推送结果</a>）。</p></div>
 
     <h2 id="author"><span class="num">三</span>创建并发布实验请求</h2>
     <ol class="steps">
@@ -388,6 +388,46 @@ expctl set lr-high env.SEED=1 metrics='loss accuracy' --unset env.WARMUP</code><
     <p><code>expctl validate --all</code> 按 ID 从旧到新一次校验全部请求文件（与 <code>list</code> 一样使用批量 Git 查询），逐个列出无效请求及原因，有任何无效请求时退出码为非零，适合放进 CI 或 pre-commit 钩子。</p>
 
     <h2 id="runner"><span class="num">四</span>提交、查看和收集</h2>
+    <h3 id="run">一条命令跑完</h3>
+    <p>在执行主机的项目仓库里只需要一条命令。请在不会断开的终端里运行，例如 <code>tmux</code>：</p>
+<pre data-lang="bash"><code>expctl run</code></pre>
+    <p>它会拉取最新的请求，列出本机能跑的，等你确认后提交；然后推送回执、等待作业，每个作业一结束就收集并推送它的结果，不论成功还是失败：</p>
+<pre data-lang="text"><code>TO SUBMIT (2)
+
+1. 20261222-warmup-10k  预热 10000 步
+  scripts/train.slurm (slurm), up to 1 node, code main @ dd7dc66c53
+  instructions: 单卡就够，大约 3 小时。先确认模型已经缓存。
+
+2. 20261222-warmup-5k  预热 5000 步
+  scripts/train.slurm (slurm), up to 1 node, code main @ dd7dc66c53
+  instructions: 单卡就够，大约 3 小时。先确认模型已经缓存。
+
+Receipts, logs, and metrics are pushed to origin/main as soon as they exist.
+Nobody reads the logs before that; --no-push keeps them here.
+
+Submit all 2 experiments? [y/N, or numbers to pick some] y
+
+12-22 19:02  20261222-warmup-10k submitted as job 53115
+12-22 19:02  20261222-warmup-5k submitted as job 53116
+12-22 19:02  pushed to origin/main (d67db4e)
+12-22 19:02  20261222-warmup-10k is RUNNING
+12-22 19:02  20261222-warmup-5k is RUNNING
+12-22 20:37  20261222-warmup-10k is FAILED after 1 h 35 min; results collected
+12-22 20:37  pushed to origin/main (0e4606e)</code></pre>
+    <p>只想跑其中一个时，回答它的编号，或者直接写名字：<code>expctl run warmup-5k</code>，其余的继续等着。</p>
+    <p><code>expctl run</code> 中断后作业照常运行，再执行一次就会接着处理。</p>
+    <ul>
+      <li>它处理本机能跑的所有待提交请求，也可以只跑指定的几个，例如 <code>expctl run 'lr-*'</code>。你确认之前不会提交任何作业，确认时也可以只选其中几个的编号；在脚本或定时任务里要加 <code>--yes</code>。之后才推送过来的新请求，需要再运行一次 <code>expctl run</code>。</li>
+      <li><code>git push</code> 必须不用输密码就能成功，因为作业结束时可能没人在场。提交之前会先检查这一点；之后推送失败会自动重试。</li>
+      <li>失败的作业同样会收集并推送，作者很快就能看到报错。作业没有留下可以收集的结果时，回执里会写明原因。</li>
+      <li>GPU 或节点预算被占用时，请求会一直等到能提交为止。</li>
+      <li>可能被 SLURM 重新排队的作业（例如被抢占的）离开队列十分钟后才会收集。</li>
+      <li>你之前在这个检出里提交、还没收集的作业也会一并收集。别人提交的作业不会动，除非你直接写出它的 ID。</li>
+      <li>不管 <code>git.push_results</code> 怎么设置，<code>run</code> 都会推送结果，而且日志在推送前没有人看过。作业可能打印密钥时请加 <code>--no-push</code>：其他步骤不变，但回执和结果只留在本机的检出里。</li>
+      <li>所有结果都收集并推送后，退出码为 0（作业本身失败也算）；你没有确认时为 1；有需要人处理的问题时为 2。</li>
+    </ul>
+
+    <h3>选择执行后端</h3>
     <p>每个请求必须且只能选择一种后端。SLURM 使用 <code>[slurm]</code>、<code>script</code>、可选的 <code>max_concurrent_nodes</code> 和可选的 <code>[slurm.env]</code>；计算节点直跑使用 <code>[local]</code>、<code>script</code>、可选的 <code>args</code>、可选的 <code>gpus</code> 和 <code>[local.env]</code>。</p>
     <div class="note"><p>local 脚本必须在 Git 中带可执行位；<code>outputs.log_glob</code> 必须是含 <code>{job_id}</code> 的精确路径，不能使用通配符。local 会捕获 stdout/stderr，固定启动节点主机名，并用 Linux <code>/proc</code> 核对 PID 身份；状态、取消和收集必须在同一节点执行。除下面的 GPU 认领外，它不提供排队、资源隔离或主机重启恢复。</p></div>
 
@@ -408,6 +448,7 @@ expctl set lr-high env.SEED=1 metrics='loss accuracy' --unset env.WARMUP</code><
     <p>作业号是本机生成的八位数字，数组任务为 <code>&lt;作业号&gt;_&lt;任务号&gt;</code>。回执记录 <code>backend = "local"</code> 与 <code>emulated_backend = "slurm"</code>；<code>status</code> 改看进程和退出状态文件，<code>cancel</code> 改向进程组发 <code>SIGTERM</code>，<code>collect</code> 写入与 <code>sacct</code> 同形状的逐任务终态。</p>
     <div class="note"><p>除 GPU 外，单机不执行 <code>#SBATCH</code> 的资源申请：没有分区、节点隔离或时间上限。<code>submit</code> 会对可能占用多节点的脚本，以及与 <code>outputs.log_glob</code> 对不上的 <code>--output</code> 文件名给出警告。<code>--skip-node-check</code> 属于 SLURM，不能与 <code>--backend local</code> 同用；<code>--backend slurm</code> 会拒绝 <code>[local]</code> 请求。</p></div>
 
+    <h3>看下一步该做什么</h3>
     <p>不确定下一步该做什么时，直接运行不带子命令的 <code>expctl</code>。它按 <code>list</code> 的方式刷新状态，列出所有还没有结束的实验（既没有 <code>reviewed</code> 也没有 <code>closed</code>），并给出每个实验下一步要执行的命令：</p>
 <pre data-lang="text"><code>OPEN EXPERIMENTS
 EXPERIMENT ID      STATUS     NEXT
@@ -417,6 +458,7 @@ EXPERIMENT ID      STATUS     NEXT
 20261011-stagger   COMPLETED  expctl collect stagger
 20261009-metric    collected  expctl report metric
 
+Submit, wait, collect, and push, all at once: expctl run
 3 reviewed experiments not shown: expctl list --status reviewed
 Every command, by workflow stage: expctl --help</code></pre>
     <p>在跑不了这些请求的机器上（例如作者自己的电脑），同一条命令显示的是交接进展到了哪一步：</p>
@@ -440,11 +482,12 @@ Every command, by workflow stage: expctl --help</code></pre>
         </tbody>
       </table>
     </div>
-    <p><code>[slurm]</code> 请求要在有 <code>sbatch</code> 的机器上提交，<code>[local]</code> 请求可以在任意 Linux 主机上提交。别人能看到什么，是按最近一次 <code>git fetch</code> 的结果判断的，<code>expctl</code> 不会为此联网；上游分支有本机没拉的提交时会另外提示。命令里用短名指代请求，只有和其他请求重名时才写完整 ID；同一阶段有多个请求时，还会给出 <code>expctl submit --all</code> 或 <code>expctl collect --all</code>。输出到管道或文件时是 JSON，每行带 <code>stage</code> 和 <code>next</code> 字段。<code>expctl --help</code> 按工作流阶段分组列出全部命令。</p>
+    <p><code>[slurm]</code> 请求要在有 <code>sbatch</code> 的机器上提交，<code>[local]</code> 请求可以在任意 Linux 主机上提交。别人能看到什么，是按最近一次 <code>git fetch</code> 的结果判断的，<code>expctl</code> 不会为此联网；上游分支有本机没拉的提交时会另外提示。命令里用短名指代请求，只有和其他请求重名时才写完整 ID；有请求可以在本机提交或收集时，还会提示可以用 <code>expctl run</code> 一次做完。输出到管道或文件时是 JSON，每行带 <code>stage</code> 和 <code>next</code> 字段。<code>expctl --help</code> 按工作流阶段分组列出全部命令。</p>
 
-    <p>也可以在 VS Code 里完成这些事：<a href="../vscode/README.md">VS Code 插件</a>（在<a href="https://marketplace.visualstudio.com/items?itemName=pride7.expctl">扩展商店</a>搜索 <code>expctl</code> 安装）列出你或 AI 写好的请求，过目后点一下就推送，并复制要发给对方的命令；对方把结果推回来时会通知你，点“查看”就能看到指标，结论也直接在页面上写。</p>
+    <p>也可以在 VS Code 里完成这些事：<a href="../vscode/README.md">VS Code 插件</a>（在<a href="https://marketplace.visualstudio.com/items?itemName=pride7.expctl">扩展商店</a>搜索 <code>expctl</code> 安装）列出你或 AI 写好的请求，过目后点一下就推送，并复制要发给对方的那条命令；对方把结果推回来时会通知你，点“查看”就能看到指标，结论也直接在页面上写。</p>
 
-    <p>在执行主机上的项目仓库里：</p>
+    <h3>分步执行</h3>
+    <p>也可以不用 <code>expctl run</code>，在执行主机上的项目仓库里一步一步来：</p>
 <pre data-lang="bash"><code>git pull --ff-only
 expctl list
 expctl show &lt;id&gt;
@@ -475,6 +518,7 @@ expctl cancel &lt;id&gt; --reason "superseded"</code></pre>
 <pre data-lang="bash"><code>expctl collect &lt;id&gt; [--worktree-root &lt;dir&gt;]
 expctl collect --all [--worktree-root &lt;dir&gt;]</code></pre>
     <p><code>collect</code> 会先确认所选后端已经终止，校验请求和 worktree，再暂存并发布日志、提取 <code>metrics.json</code>，最后记录执行终态。<code>logs</code>、<code>collect</code> 和 <code>clean</code> 都直接使用回执记录的 worktree（核对其目录名等于 <code>code.worktree</code> 且不在主仓库内），无需重复传入提交时的 <code>--worktree-root</code>；显式传入时则要求两者一致。</p>
+    <p>收集时还会记录作业的开始和结束时间（SLURM 作业取自 <code>sacct</code>），<code>status</code>、<code>collect</code> 和报告会显示跑了多久。</p>
     <p><code>collect</code> 不会等待作业，也不会覆盖已经收集或残留的结果；同一请求的收集过程使用互斥锁串行化。作业仍在队列、没有匹配日志、worktree 不一致、结果已存在或目标文件名冲突时都会报错。</p>
     <p><code>expctl collect --all</code> 会按 ID 从旧到新处理所有已有回执但尚未收集的请求。每个请求单独收集：作业仍在队列或仍在运行的请求只标记为未完成并跳过，待作业结束后再次运行该命令即可；其他错误（如请求被修改、worktree 不一致、没有匹配日志）只跳过该请求并记录，其余继续；有任何失败时退出码为非零。<code>--worktree-root</code> 同样适用于每个请求。</p>
 
@@ -561,7 +605,7 @@ push_results = false</code></pre>
       <li><code>git.push_results</code>：<code>submit</code>、<code>cancel</code>、<code>collect</code> 之后是否自动提交并推送它们记录的结果，默认 <code>false</code>。</li>
     </ul>
     <h3 id="push-results">自动推送结果</h3>
-    <p>请求由别人来跑时，回执和结果要等对方推送之后才能看到。把 <code>git.push_results</code> 设为 <code>true</code>，这一步就由 expctl 完成：<code>submit</code>、<code>cancel</code>、<code>collect</code> 结束后，把回执、日志、指标和 local 作业的退出状态提交并推送到当前分支的上游分支。报告、<code>closed.json</code> 和请求文件仍由人来推送。<code>expctl collect --all</code> 会跳过没跑完的作业，所以对方可以定时运行它。</p>
+    <p>请求由别人来跑时，回执和结果要等对方推送之后才能看到。<code>expctl run</code> 总会推送；把 <code>git.push_results</code> 设为 <code>true</code>，分步执行时也由 expctl 完成这一步：<code>submit</code>、<code>cancel</code>、<code>collect</code> 结束后，把回执、日志、指标和 local 作业的退出状态提交并推送到当前分支的上游分支。报告、<code>closed.json</code> 和请求文件仍由人来推送。<code>expctl collect --all</code> 会跳过没跑完的作业，所以对方可以定时运行它。</p>
     <ul>
       <li>只推送这些文件。已暂存的改动、未提交的编辑和其他没推送的提交都保持原样；即使上游分支有了新提交，工作区里的文件也不会变，这时结果以一个合并提交的形式进入上游。</li>
       <li>推送失败只给出警告，因为作业本身不受影响；下一次 <code>submit</code>、<code>cancel</code> 或 <code>collect</code> 会再试。</li>
@@ -589,6 +633,7 @@ push_results = false</code></pre>
         <tr><td><code>expctl validate --all [--json]</code></td><td>校验全部请求并列出无效项；有无效请求时退出码非零，适合 CI</td></tr>
         <tr><td><code>expctl show &lt;id&gt; [--json]</code></td><td>终端下显示请求摘要（问题、判定规则、代码、后端、输出、已记录状态和下一步）；重定向或 <code>--json</code> 时输出 JSON；<code>--no-validate</code> 也能输出还不合格的请求</td></tr>
         <tr><td><code>expctl show --template</code></td><td>以 JSON 输出新请求的模板</td></tr>
+        <tr><td><code>expctl run [&lt;id&gt;...] [-y|--yes] [--backend local|slurm] [--allow-login-node] [--no-push] [--json]</code></td><td>拉取，确认后提交本机能跑的请求，推送回执，等待作业，逐个收集并推送结果；中断后再次运行会接着处理</td></tr>
         <tr><td><code>expctl submit &lt;id&gt;... [--no-push] [--json]</code></td><td>准备 worktree，并通过请求声明的后端启动作业</td></tr>
         <tr><td><code>expctl submit &lt;id&gt; --backend local|slurm</code></td><td>覆盖请求声明的后端；<code>--backend local</code> 在本机运行 <code>[slurm]</code> 请求的脚本</td></tr>
         <tr><td><code>expctl submit &lt;id&gt; --dry-run</code></td><td>验证并预览提交，不创建资源或启动作业</td></tr>
@@ -636,7 +681,7 @@ push_results = false</code></pre>
       <li><strong>作业不再需要</strong>：先用 <code>expctl cancel &lt;id&gt; --dry-run</code> 核对作业号，再正式取消；作业离开队列后仍应收集证据。</li>
       <li><strong>作业失败、超时或被抢占</strong>：保留原回执和日志，在报告中记录失败原因；确认原作业离开队列后用 <code>expctl rerun</code> 创建新 ID，复用的 worktree 必须仍然干净。</li>
       <li><strong>日志未找到</strong>：核对作业是否结束、<code>outputs.log_glob</code> 是否包含正确的 <code>{job_id}</code> 位置，以及日志是否写在固定 worktree 中。</li>
-      <li><strong>自动化或 AI 操作</strong>：先执行并审阅 <code>--dry-run</code>，再明确授权正式提交。expctl 不会自动重试、重新提交或判定实验结论；除非 <code>git.push_results</code> 为 <code>true</code>，也不会提交 Git 变更。</li>
+      <li><strong>自动化或 AI 操作</strong>：先执行并审阅 <code>--dry-run</code>，再明确授权正式提交；<code>expctl run --yes</code> 同样要先得到授权。expctl 不会自动重跑失败的作业，也不会判定实验结论；除了 <code>expctl run</code>，以及 <code>git.push_results</code> 为 <code>true</code> 时，也不会提交 Git 变更。</li>
     </ul>
   </main>
 

@@ -166,13 +166,17 @@
   "Results have arrived": "结果到了",
   "View": "查看",
   "Pull and View": "拉取并查看",
-  "Copy Commands for the Runner": "复制给对方的运行命令",
-  "1. Submit": "1. 提交作业",
-  "2. When the jobs have ended, send back the results": "2. 作业跑完后，把结果推回来",
-  "Copied. Send it to the runner: it submits the jobs and sends back the results.": "已复制，发给对方就行：里面有提交作业和推回结果的命令。",
+  "Copied. Send it to the runner: it submits the jobs and sends back the results.": "已复制，发给对方就行：它会提交作业，跑完后自动把结果推回来。",
   "Read it through, then push it to hand it over.": "过目一遍，没问题就推送，交给对方。",
   "The results have arrived. Pull them to have a look.": "对方已经把结果推回来了，拉取就能看。",
   "What Will Run": "要跑什么",
   "Files": "文件",
-  "Files the Job Needs": "作业需要的文件"
+  "Files the Job Needs": "作业需要的文件",
+  "Copy the Command for the Runner": "复制给对方的运行命令",
+  "In the repository, for example in tmux. Needs expctl 0.17: uv tool upgrade expctl": "在仓库目录里运行，最好放在 tmux 里。需要 expctl 0.17：uv tool upgrade expctl",
+  "{0} s": "{0} 秒",
+  "ran {0}": "跑了 {0}",
+  "Ended without results": "已结束，但没有结果",
+  "The job has ended, but the runner could not collect its results: {0}": "作业已经结束，但对方那边没能收集到结果：{0}",
+  "The job has ended, but its results could not be collected: {0}.": "作业已经结束，但没能收集到结果：{0}。"
 }

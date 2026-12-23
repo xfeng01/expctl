@@ -36,7 +36,7 @@ function actionLabel(action) {
     case 'submit':
       return t('Submit in Terminal');
     case 'copyCommands':
-      return t('Copy Commands for the Runner');
+      return t('Copy the Command for the Runner');
     case 'followLogs':
       return t('Follow Logs');
     case 'refresh':
@@ -62,6 +62,9 @@ function actionLabel(action) {
 
 /** What to do now, or who it waits for. @param {Experiment} row */
 function advice(row) {
+  if (model.isStuck(row)) {
+    return t('The job has ended, but the runner could not collect its results: {0}', row.problem ?? '');
+  }
   switch (model.kindOf(row)) {
     case 'share':
       return t('Read it through, then push it to hand it over.');
@@ -116,12 +119,14 @@ function steps(row) {
 function facts(row) {
   const now = Date.now();
   const good = model.succeeded(row.execution);
+  const ran = model.ran(row, t);
   const parts = [
     row.id,
     row.submitted_by,
     row.job_id && t('job {0}', row.job_id),
     row.execution &&
       html`<span class="${good ? 'good' : good === false && 'bad'}">${model.outcome(row.execution, t)}</span>`,
+    ran && t('ran {0}', ran),
     model.ago(row.collected_at ?? row.submitted_at ?? row.requested_at, now, t),
   ].filter(Boolean);
   return html`<p class="facts">${parts.map((part, index) => html`${index > 0 && ' · '}${part}`)}</p>`;
@@ -275,6 +280,8 @@ function receiptFacts(receipt) {
       submitted_at,
       collected_at: collection?.collected_at,
       execution: collection?.scheduler?.state,
+      started_at: collection?.scheduler?.started_at,
+      finished_at: collection?.scheduler?.finished_at,
     };
   } catch {
     return {};

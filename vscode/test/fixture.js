@@ -59,7 +59,11 @@ function collected(repo, id, state) {
     status: 'collected',
     collection: {
       collected_at: new Date(Date.now() - 40 * 60_000).toISOString(),
-      scheduler: { state },
+      scheduler: {
+        state,
+        started_at: new Date(Date.now() - 140 * 60_000).toISOString(),
+        finished_at: new Date(Date.now() - 45 * 60_000).toISOString(),
+      },
       logs: [],
     },
   });

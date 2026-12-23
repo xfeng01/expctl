@@ -189,7 +189,8 @@ async function run() {
       git(runner, 'add', '-A');
       git(runner, 'commit', '-q', '-m', 'Results');
       git(runner, 'push', '-q');
-      git(author, 'fetch', '-q');
+      // As with git.autofetch. A fetch in a terminal is only noticed once the window has the focus.
+      await (await repository.gitRepository()).fetch();
       await until('the results', async () => (await find('warmup')).row.stage === 'report');
       await until('the page', () => page.panel?.title === 'warmup' && /<textarea id="conclusion"/.test(page.body));
       dialog.restore();
@@ -197,13 +198,12 @@ async function run() {
       assert.deepEqual(dialog.calls, [['Results have arrived for warmup.', 'View']]);
       assert.equal(repository.overview.behind, 0);
     }],
-    ['copies all that the runner has to do', async () => {
+    ['copies the command for the runner', async () => {
       const dialog = answering('showInformationMessage');
       await vscode.commands.executeCommand('expctl.copyCommands', await find('draft'));
       dialog.restore();
       const text = await vscode.env.clipboard.readText();
-      assert.match(text, /^git pull && expctl submit 20261202-draft; git add expctl\/results/m);
-      assert.match(text, /^expctl collect 20261202-draft; git add/m);
+      assert.match(text, /^expctl run 20261202-draft$/m);
     }],
     ['marks what is left to fill in', async () => {
       const id = '20261203-by-hand';

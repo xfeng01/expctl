@@ -71,6 +71,11 @@ async function activate(context) {
         case 'finished':
           void vscode.window.showInformationMessage(t('Finished, ready to collect: {0}.', names));
           break;
+        case 'stuck':
+          void vscode.window.showWarningMessage(
+            t('The job has ended, but its results could not be collected: {0}.', names),
+          );
+          break;
         case 'results': {
           const look = t('View');
           const pulled = rows.every((row) => row.stage !== 'pull');

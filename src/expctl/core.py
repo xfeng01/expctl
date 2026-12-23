@@ -137,8 +137,9 @@ required = true
 
 [git]
 # Whether submit, cancel, and collect also commit and push the receipt, logs,
-# and metrics they record, to the upstream of the checked-out branch. Nothing
-# else is pushed. Logs then leave the machine without anyone reading them first.
+# and metrics they record, to the upstream of the checked-out branch, as
+# `expctl run` always does. Nothing else is pushed. Logs then leave the machine
+# without anyone reading them first.
 push_results = false
 """
 
@@ -357,7 +358,11 @@ class ExpctlError(RuntimeError):
     """A user-correctable experiment-control error."""
 
 
-class ExpctlNotReady(ExpctlError):
+class ExpctlTryLater(ExpctlError):
+    """Nothing is wrong with the request: the same step can work later."""
+
+
+class ExpctlNotReady(ExpctlTryLater):
     """The job has not finished yet, so its results cannot be collected."""
 
 
@@ -790,6 +795,7 @@ def _is_pattern(reference: str) -> bool:
 # What a pattern leaves out for each command, as told to the user. A command
 # missing here takes every request the pattern matches.
 PATTERN_SKIPS = {
+    "run": "already finished",
     "submit": "not waiting to be submitted",
     "pin": "not waiting to be submitted",
     "collect": "with nothing to collect",
@@ -803,7 +809,9 @@ def _pattern_applies(
 ) -> bool:
     if command in {"submit", "pin"}:
         return _awaits_submission(repo, config, experiment_id)
-    if command == "collect":
+    if command == "run" and _awaits_submission(repo, config, experiment_id):
+        return True
+    if command in {"run", "collect"}:
         return _awaits_collection(repo, config, experiment_id)
     if command == "close":
         status = _stored_request_state(repo, config, experiment_id)["status"]
@@ -2459,7 +2467,7 @@ def _check_node_budget(repo: Path, config: Config, requested: int) -> dict[str, 
     active_nodes, pending_nodes = _slurm_reservations(repo)
     reserved = len(active_nodes) + pending_nodes
     if reserved + requested > config.max_total_nodes:
-        raise ExpctlError(
+        raise ExpctlTryLater(
             f"SLURM node budget would exceed {config.max_total_nodes}: "
             f"active={len(active_nodes)}, pending_reservations={pending_nodes}, "
             f"request={requested}. Wait or submit manually with an approved hold."
@@ -2597,7 +2605,7 @@ def _check_worktree_available(
                     continue
                 raise
         if active:
-            raise ExpctlError(
+            raise ExpctlTryLater(
                 f"worktree {worktree} is still used by {other_id} (job {job_id})"
             )
 
@@ -2846,7 +2854,7 @@ def _claim_gpus(
                 if wanted is None
                 else "; submit it again once they are free"
             )
-            raise ExpctlError(
+            raise ExpctlTryLater(
                 f"the job needs {count} GPU(s), but only {len(claimed)} of "
                 f"{len(pool)} are free (from {source}); in use: {in_use}{hint}"
             )
@@ -3861,7 +3869,7 @@ def _queue_statuses(repo: Path, job_ids: list[str]) -> list[dict[str, str]]:
     if result.returncode != 0:
         detail = result.stderr.strip() or result.stdout.strip()
         if "invalid job id" not in detail.lower():
-            raise ExpctlError(
+            raise ExpctlTryLater(
                 f"squeue query failed for jobs {','.join(job_ids)}: {detail}"
             )
         # Completed or purged jobs produce this on some SLURM versions. Keep
@@ -4611,6 +4619,16 @@ def extract_metrics(text: str, names: list[str]) -> dict[str, float]:
     return extracted
 
 
+def _slurm_time(value: str) -> dt.datetime | None:
+    """A time as sacct prints it: seconds, or local time where it ignores %s."""
+    try:
+        if value.isdecimal():
+            return dt.datetime.fromtimestamp(int(value), dt.UTC) if int(value) else None
+        return dt.datetime.fromisoformat(value).astimezone(dt.UTC)
+    except (OSError, OverflowError, ValueError):
+        return None  # "Unknown" or "None", for a job that did not get there
+
+
 def _scheduler_status(repo: Path, job_id: str) -> dict[str, Any]:
     result = _run(
         [
@@ -4619,23 +4637,38 @@ def _scheduler_status(repo: Path, job_id: str) -> dict[str, Any]:
             job_id,
             "--parsable2",
             "--noheader",
-            "--format=JobIDRaw,State,ExitCode",
+            "--format=JobIDRaw,State,ExitCode,Start,End",
         ],
         cwd=repo,
         check=False,
+        env={**os.environ, "SLURM_TIME_FORMAT": "%s"},
     )
     if result.returncode != 0:
         detail = result.stderr.strip() or result.stdout.strip()
         return {"state": "UNKNOWN", "detail": detail}
     rows = []
+    started: list[dt.datetime | None] = []
+    finished: list[dt.datetime | None] = []
     for line in result.stdout.splitlines():
         fields = line.split("|")
         if len(fields) >= 3 and "." not in fields[0]:
             rows.append(
                 {"job_id": fields[0], "state": fields[1], "exit_code": fields[2]}
             )
+            times = [_slurm_time(field) for field in (fields[3:5] + ["", ""])[:2]]
+            started.append(times[0])
+            finished.append(times[1])
     states = sorted({row["state"] for row in rows})
-    return {"state": ",".join(states) if states else "UNKNOWN", "jobs": rows}
+    status: dict[str, Any] = {
+        "state": ",".join(states) if states else "UNKNOWN",
+        "jobs": rows,
+    }
+    # An array runs from the start of its first task to the end of its last.
+    if any(started):
+        status["started_at"] = min(filter(None, started)).isoformat()
+    if finished and all(finished):
+        status["finished_at"] = max(filter(None, finished)).isoformat()
+    return status
 
 
 def _scheduler_status_rows(repo: Path, job_ids: list[str]) -> list[dict[str, str]]:
@@ -4935,6 +4968,7 @@ def collect_request(
             published_metrics = True
             receipt["status"] = "collected"
             receipt["collection"] = collection
+            receipt.pop("collection_error", None)
             _atomic_write_json(receipt_path, receipt)
             return collection
         except BaseException:
@@ -4946,6 +4980,26 @@ def collect_request(
             raise
         finally:
             shutil.rmtree(staging, ignore_errors=True)
+
+
+def _record_collection_error(
+    repo: Path, config: Config, experiment_id: str, *, state: str, error: str
+) -> None:
+    """Note in the receipt that a job ended without results that can be collected.
+
+    The experiment can still be collected once the cause is gone. Until then,
+    this is how the author learns that waiting is of no use.
+    """
+    with _result_collection_guard(repo, experiment_id):
+        receipt_path = result_dir(repo, config, experiment_id) / "receipt.json"
+        receipt = _load_receipt(receipt_path)
+        if receipt.get("status") != "collected":
+            receipt["collection_error"] = {
+                "state": state,
+                "error": error,
+                "at": dt.datetime.now(dt.UTC).isoformat(),
+            }
+            _atomic_write_json(receipt_path, receipt)
 
 
 def _awaits_collection(repo: Path, config: Config, experiment_id: str) -> bool:
@@ -5180,7 +5234,7 @@ def _foreign_receipt(
     )
 
 
-def _fetch_upstream(repo: Path, upstream: Upstream) -> str:
+def _fetch_upstream(repo: Path, upstream: Upstream, *, unattended: bool = False) -> str:
     """Fetch the upstream branch and return its commit."""
     _run(
         [
@@ -5193,21 +5247,26 @@ def _fetch_upstream(repo: Path, upstream: Upstream) -> str:
             upstream.ref,
         ],
         cwd=repo,
-        env=_git_network_environment(),
+        env=_git_network_environment(unattended),
         timeout=GIT_NETWORK_TIMEOUT,
     )
     return _git_text(repo, "rev-parse", "--verify", upstream.tracking).strip()
 
 
-def _git_network_environment() -> dict[str, str]:
+def _git_network_environment(unattended: bool = False) -> dict[str, str]:
     """Let Git ask for credentials only where someone can answer."""
-    if sys.stdin is not None and sys.stdin.isatty():
+    if not unattended and sys.stdin is not None and sys.stdin.isatty():
         return dict(os.environ)
     return {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
 
 
 def push_results(
-    repo: Path, config: Config, experiment_ids: list[str], *, action: str
+    repo: Path,
+    config: Config,
+    experiment_ids: list[str],
+    *,
+    action: str,
+    unattended: bool = False,
 ) -> dict[str, Any] | None:
     """Commit and push the recorded results of these experiments, and only those.
 
@@ -5230,11 +5289,12 @@ def push_results(
         queue.write_text("\n".join(waiting) + "\n", encoding="utf-8")
         upstream = _upstream(repo)
         _check_git_identity(repo)
-        print(f"expctl: pushing results to {upstream.name}", file=sys.stderr)
+        if not unattended:
+            print(f"expctl: pushing results to {upstream.name}", file=sys.stderr)
 
         rejected: tuple[str, str] | None = None
         for _ in range(PUSH_ATTEMPTS):
-            base = _fetch_upstream(repo, upstream)
+            base = _fetch_upstream(repo, upstream, unattended=unattended)
             if rejected is not None and rejected[0] == base:
                 # Nobody else pushed in between, so trying again cannot help.
                 raise ExpctlError(f"git push failed: {rejected[1]}")
@@ -5286,7 +5346,7 @@ def push_results(
                     ],
                     cwd=repo,
                     check=False,
-                    env=_git_network_environment(),
+                    env=_git_network_environment(unattended),
                     timeout=GIT_NETWORK_TIMEOUT,
                 )
                 if push.returncode != 0:
@@ -5330,6 +5390,11 @@ def _report_push(repo: Path, config: Config, ids: list[str], *, action: str) -> 
             file=sys.stderr,
         )
         return
+    _tell_push(result)
+
+
+def _tell_push(result: dict[str, Any] | None) -> None:
+    """Say on stderr what `push_results` sent and what it left out."""
     if result is None:
         return
     if result["pushed"]:
@@ -5389,6 +5454,430 @@ def _pushing_results(
         _report_push(repo, config, ids, action=args.command)
         raise
     _report_push(repo, config, ids, action=args.command)
+
+
+# How often `run` looks at its jobs: soon after anything happened, since a job
+# that fails usually fails early, and seldom once they are under way.
+RUN_POLL_SECONDS = (10.0, 60.0)
+RUN_POLL_SLOWS_AFTER = 300.0
+# How long a job has to be out of the queue before `run` believes a state that
+# may not be the last one, or gives up on results that cannot be collected.
+RUN_SETTLE_SECONDS = 600.0
+# How long `run` waits before it tries a failed push again, at first and at
+# most, and when it stops trying once every job is done.
+RUN_PUSH_RETRY_SECONDS = (60.0, 1800.0)
+RUN_PUSH_PATIENCE = 86400.0
+# SLURM may put such a job back into the queue.
+REQUEUED_SLURM_STATES = frozenset(
+    {"BOOT_FAIL", "NODE_FAIL", "PREEMPTED", "REVOKED", "SPECIAL_EXIT"}
+)
+
+
+def _update_checkout(repo: Path, upstream: Upstream) -> None:
+    """Fast-forward to the upstream branch, for new requests and all receipts."""
+    commit = _fetch_upstream(repo, upstream, unattended=True)
+    if _is_ancestor(repo, commit, "HEAD"):
+        return
+    merge = _run(
+        ["git", "merge", "--ff-only", "--quiet", commit], cwd=repo, check=False
+    )
+    if merge.returncode != 0:
+        raise ExpctlError(
+            f"this checkout cannot be updated to {upstream.name}: "
+            f"{merge.stderr.strip() or merge.stdout.strip()}\n"
+            "Run git pull, settle what it reports, and start expctl run again"
+        )
+
+
+def _check_push(repo: Path, upstream: Upstream) -> None:
+    """Make sure that results can be pushed before anything takes compute."""
+    _check_git_identity(repo)
+    command = ["git", "push", "--dry-run", "--quiet", "--no-follow-tags"]
+    command += [upstream.remote, f"{upstream.tracking}:{upstream.ref}"]
+    push = _run(
+        command,
+        cwd=repo,
+        check=False,
+        env=_git_network_environment(unattended=True),
+        timeout=GIT_NETWORK_TIMEOUT,
+    )
+    if push.returncode != 0:
+        raise ExpctlError(
+            f"results could not be pushed to {upstream.name}: "
+            f"{push.stderr.strip() or push.stdout.strip()}\n"
+            "It has to work without a password, since nobody may be there when "
+            "the jobs end"
+        )
+
+
+def _submitted_here(receipt: dict[str, Any], *, by_anyone: bool) -> bool:
+    """Whether a job is for this user to collect on this host.
+
+    SLURM receipts do not name the cluster, so a worktree that is not here
+    tells that the job is not either.
+    """
+    worktree, who = receipt.get("worktree"), receipt.get("submitted_by")
+    if isinstance(worktree, str) and not Path(worktree).is_dir():
+        return False
+    return by_anyone or not who or who == getpass.getuser()
+
+
+def plan_run(
+    repo: Path,
+    config: Config,
+    references: list[str],
+    *,
+    backend: str | None = None,
+    allow_login_node: bool = False,
+) -> dict[str, Any]:
+    """What `run` can do on this host, for some experiments or for all of them.
+
+    `submit` has the requests that are ready to be submitted, `follow` the
+    submitted jobs that are not collected yet, `refused` those that need
+    somebody to look at them, and `elsewhere` counts what is not for this user
+    on this host. Jobs of other users are only followed when they are named.
+    """
+    ids, notes = select_experiment_ids(repo, config, references, command="run")
+    if not references:
+        ids = _existing_request_ids(repo, config)
+    submit: list[dict[str, Any]] = []
+    follow: list[dict[str, str]] = []
+    refused: list[dict[str, str]] = []
+    elsewhere: Counter[str] = Counter()
+    for experiment_id in ids:
+        place, problem = None, None
+        if _awaits_submission(repo, config, experiment_id):
+            try:
+                request, _ = load_request(repo, config, experiment_id)
+                if backend != "local" and (
+                    host := _submission_place(repo, config, experiment_id)
+                ):
+                    place = f"on {host}"
+                if place is None:
+                    with contextlib.suppress(ExpctlTryLater):
+                        submit_request(
+                            repo,
+                            config,
+                            experiment_id,
+                            dry_run=True,
+                            skip_node_check=False,
+                            worktree_root=None,
+                            backend=backend,
+                            allow_login_node=allow_login_node,
+                        )
+                    submit.append({"experiment_id": experiment_id, "request": request})
+            except ExpctlError as exc:
+                problem = str(exc)
+        elif _awaits_collection(repo, config, experiment_id):
+            state = _stored_request_state(repo, config, experiment_id)
+            if host := _job_elsewhere(repo, config, experiment_id):
+                place = f"on {host}"
+            elif state.get("job_id") and not _submitted_here(
+                _load_receipt(result_dir(repo, config, experiment_id) / "receipt.json"),
+                by_anyone=bool(references),
+            ):
+                place = f"where {state.get('submitted_by', 'somebody')} submitted it"
+            if place is None and not state.get("job_id"):
+                problem = (
+                    f"its receipt says {state['status']} and names no job; see "
+                    f"expctl status {experiment_id}"
+                )
+            elif place is None:
+                follow.append(
+                    {"experiment_id": experiment_id, "job_id": state["job_id"]}
+                )
+        elif references:
+            status = _stored_request_state(repo, config, experiment_id)["status"]
+            notes.append(f"{experiment_id} is {status}; nothing to run")
+        if place is not None and references:
+            problem = f"it has to be handled {place}"
+        elif place is not None:
+            elsewhere[place] += 1
+        if problem is not None:
+            refused.append({"experiment_id": experiment_id, "error": problem})
+    return {
+        "submit": submit,
+        "follow": follow,
+        "refused": refused,
+        "elsewhere": dict(elsewhere),
+        "notes": notes,
+    }
+
+
+def _has_ended(status: dict[str, Any]) -> bool:
+    """Whether a job is over for good, as far as its state tells."""
+    if not _status_is_terminal(status):
+        return False
+    states = {_slurm_state_name(part) for part in _status_state(status).split(",")}
+    return status.get("backend") == "local" or not states & REQUEUED_SLURM_STATES
+
+
+def _say(message: str) -> None:
+    """Print one line of the diary that `run` keeps on stderr."""
+    now = dt.datetime.now().strftime("%m-%d %H:%M")
+    print(_stdout_safe(f"{now}  {message}"), file=sys.stderr, flush=True)
+
+
+class _Pusher:
+    """Pushes what a run records, and tries again later when that fails."""
+
+    def __init__(self, repo: Path, config: Config, *, enabled: bool) -> None:
+        self.repo = repo
+        self.config = config
+        self.enabled = enabled
+        self.unsent: dict[str, None] = {}
+        self.error: str | None = None
+        self.failing_since = self.due = self.delay = 0.0
+
+    def push(self, experiment_ids: list[str], *, action: str) -> None:
+        self.unsent.update(dict.fromkeys(experiment_ids))
+        if not self.enabled or not self.unsent:
+            return
+        try:
+            result = push_results(
+                self.repo,
+                self.config,
+                list(self.unsent),
+                action=action,
+                unattended=True,
+            )
+        except (ExpctlError, OSError) as exc:
+            now = time.monotonic()
+            first, longest = RUN_PUSH_RETRY_SECONDS
+            if self.error is None:
+                self.failing_since, self.delay = now, first
+            else:
+                self.delay = min(2 * self.delay, longest)
+            self.due = now + self.delay
+            if str(exc) != self.error:
+                self.error = str(exc)
+                _say(
+                    f"warning: could not push, so nobody else sees this yet: {exc}\n"
+                    "The jobs go on, and expctl keeps trying to push."
+                )
+            return
+        self.unsent.clear()
+        self.error = None
+        if result is not None:
+            if result["pushed"]:
+                _say(f"pushed to {result['upstream']} ({result['commit'][:7]})")
+            _tell_push({**result, "pushed": []})
+
+    def retry(self) -> None:
+        if self.error is not None and time.monotonic() >= self.due:
+            self.push([], action="collect")
+
+    def is_worth_waiting(self) -> bool:
+        return (
+            self.error is not None
+            and time.monotonic() - self.failing_since < RUN_PUSH_PATIENCE
+        )
+
+
+class ExperimentRun:
+    """Submits requests, waits for the jobs, collects, and pushes along the way.
+
+    Everything it has to remember is in the receipts, so one that was
+    interrupted is continued by starting another. A request that cannot start
+    yet, because the GPUs or nodes are taken, is tried again until it can.
+    """
+
+    def __init__(
+        self,
+        repo: Path,
+        config: Config,
+        *,
+        waiting: list[str],
+        following: list[str],
+        push: bool,
+        backend: str | None = None,
+        allow_login_node: bool = False,
+    ) -> None:
+        self.repo = repo
+        self.config = config
+        self.waiting = list(waiting)
+        # The last state that was told, by experiment.
+        self.following = dict.fromkeys(following, "")
+        self.backend = backend
+        self.allow_login_node = allow_login_node
+        self.pusher = _Pusher(repo, config, enabled=push)
+        # Since when a job is out of the queue, and what was said about it.
+        self.gone_since: dict[str, float] = {}
+        self.told: dict[str, str] = {}
+        self.news_at = time.monotonic()
+        self.submitted: list[str] = []
+        self.collected: list[dict[str, Any]] = []
+        self.failed: list[dict[str, str]] = []
+
+    def say(self, message: str) -> None:
+        self.news_at = time.monotonic()
+        _say(message)
+
+    def say_once(self, subject: str, message: str) -> None:
+        if self.told.get(subject) != message:
+            self.told[subject] = message
+            self.say(message)
+
+    def leave_to_others(self, experiment_id: str) -> None:
+        self.say(f"{experiment_id} was taken care of by another command")
+        self.following.pop(experiment_id, None)
+
+    def fail(self, experiment_id: str, error: ExpctlError) -> None:
+        self.failed.append({"experiment_id": experiment_id, "error": str(error)})
+        self.say(f"{experiment_id} failed: {error}")
+
+    def submit(self) -> None:
+        handled: list[str] = []
+        for experiment_id in list(self.waiting):
+            if not _awaits_submission(self.repo, self.config, experiment_id):
+                self.leave_to_others(experiment_id)
+                self.waiting.remove(experiment_id)
+                continue
+            try:
+                receipt = submit_request(
+                    self.repo,
+                    self.config,
+                    experiment_id,
+                    dry_run=False,
+                    skip_node_check=False,
+                    worktree_root=None,
+                    backend=self.backend,
+                    allow_login_node=self.allow_login_node,
+                )
+            except ExpctlTryLater as exc:
+                self.say_once(experiment_id, f"{experiment_id} waits: {exc}")
+                continue
+            except ExpctlError as exc:
+                self.fail(experiment_id, exc)
+            else:
+                self.submitted.append(experiment_id)
+                self.following[experiment_id] = ""
+                self.say(f"{experiment_id} submitted as job {receipt.get('job_id')}")
+            self.waiting.remove(experiment_id)
+            handled.append(experiment_id)
+        # A submission with an unknown outcome also leaves a receipt.
+        self.pusher.push(handled, action="submit")
+
+    def queued(self) -> tuple[dict[str, dict[str, Any]], set[str]]:
+        """The jobs in the SLURM queue, and those SLURM gave no answer about.
+
+        One query covers them all, however many there are.
+        """
+        jobs: dict[str, str] = {}
+        for experiment_id in self.following:
+            state = _stored_request_state(self.repo, self.config, experiment_id)
+            if state.get("backend", "slurm") == "slurm" and "job_id" in state:
+                jobs[state["job_id"]] = experiment_id
+        try:
+            rows = _queue_statuses(self.repo, list(jobs))
+        except ExpctlError as exc:
+            self.say_once("squeue", f"SLURM does not answer, still waiting: {exc}")
+            return {}, set(jobs.values())
+        self.told.pop("squeue", None)
+        counts: dict[str, Counter[str]] = {}
+        for row in rows:
+            if owner := _requested_job_id(row["job"], set(jobs)):
+                counts.setdefault(jobs[owner], Counter())[row["state"]] += 1
+        return {
+            experiment_id: {"in_queue": True, "queue_counts": states}
+            for experiment_id, states in counts.items()
+        }, set()
+
+    def follow(self) -> None:
+        queued, unknown = self.queued()
+        for experiment_id in list(self.following):
+            if experiment_id in unknown:
+                continue
+            try:
+                status = queued.get(experiment_id) or status_request(
+                    self.repo, self.config, experiment_id
+                )
+            except ExpctlError as exc:
+                self.fail(experiment_id, exc)
+                del self.following[experiment_id]
+                continue
+            if status.get("receipt_status") == "collected" or "closed" in status:
+                self.leave_to_others(experiment_id)
+                continue
+            state = _status_state(status)
+            if status.get("in_queue"):
+                self.gone_since.pop(experiment_id, None)
+                if state != self.following[experiment_id]:
+                    self.following[experiment_id] = state
+                    self.say(f"{experiment_id} is {state}")
+                continue
+            now = time.monotonic()
+            gone = now - self.gone_since.setdefault(experiment_id, now)
+            if _has_ended(status) or gone >= RUN_SETTLE_SECONDS:
+                self.collect(experiment_id, state, give_up=gone >= RUN_SETTLE_SECONDS)
+
+    def collect(self, experiment_id: str, state: str, *, give_up: bool) -> None:
+        try:
+            collection = collect_request(self.repo, self.config, experiment_id)
+        except ExpctlTryLater:
+            return
+        except ExpctlError as exc:
+            if not _awaits_collection(self.repo, self.config, experiment_id):
+                self.leave_to_others(experiment_id)
+                return
+            if not give_up:
+                # Log files can take a while to appear on a shared file system.
+                self.say_once(
+                    experiment_id,
+                    f"{experiment_id} is {state}, but cannot be collected yet: {exc}",
+                )
+                return
+            self.fail(experiment_id, exc)
+            with contextlib.suppress(ExpctlError):
+                _record_collection_error(
+                    self.repo, self.config, experiment_id, state=state, error=str(exc)
+                )
+        else:
+            execution = collection["scheduler"]
+            result = {
+                "experiment_id": experiment_id,
+                "state": execution.get("state", state),
+                "missing_metrics": collection["missing_metrics"],
+            }
+            for key in ("started_at", "finished_at"):
+                if execution.get(key):
+                    result[key] = execution[key]
+            self.collected.append(result)
+            ran = _ran(execution)
+            self.say(
+                f"{experiment_id} is {result['state']}"
+                + (f" after {ran}" if ran else "")
+                + "; results collected"
+            )
+        del self.following[experiment_id]
+        self.pusher.push([experiment_id], action="collect")
+
+    def finish(self) -> dict[str, Any]:
+        """Run until every job is collected and everything is pushed."""
+        # What an interrupted run could not push any more.
+        self.pusher.push(list(self.following), action="submit")
+        self.submit()
+        if count := len(self.waiting) + len(self.following):
+            self.say(
+                f"waiting for {count} job{'s' if count != 1 else ''}. Keep this "
+                "running, for example in tmux. If it stops, the jobs go on, and "
+                "expctl run takes over from here."
+            )
+        while True:
+            self.follow()
+            if self.waiting:
+                self.submit()
+            self.pusher.retry()
+            if not (self.waiting or self.following or self.pusher.is_worth_waiting()):
+                break
+            recent = time.monotonic() - self.news_at < RUN_POLL_SLOWS_AFTER
+            time.sleep(RUN_POLL_SECONDS[0 if recent else 1])
+        return {
+            "submitted": self.submitted,
+            "collected": self.collected,
+            "failed": self.failed,
+            "pushed": self.pusher.enabled and self.pusher.error is None,
+        }
 
 
 def report_path(repo: Path, config: Config, experiment_id: str) -> Path:
@@ -5453,6 +5942,8 @@ def _render_report(
         ("Commit", f"`{code['commit']}` ({code['branch']})"),
         ("Job", submitted),
         ("Execution", verdict),
+        ("Ran", _ran(scheduler)),
+        ("Finished", scheduler.get("finished_at")),
         ("Collected", collection.get("collected_at")),
         ("Logs", ", ".join(f"`{log}`" for log in logs) or "none"),
     ]
@@ -6432,6 +6923,11 @@ def _render_status_result(result: dict[str, Any], *, result_path: str) -> str:
             else None,
         ),
         ("Exit", ", ".join(exit_codes) if exit_codes else None),
+        ("Ran", _ran(accounting)),
+        (
+            "Finished",
+            accounting.get("finished_at") if isinstance(accounting, dict) else None,
+        ),
         (
             "Cancelled",
             " ".join(
@@ -6527,12 +7023,127 @@ def _render_collect_result(result: dict[str, Any], *, experiment_id: str) -> str
             ("Experiment", experiment_id),
             ("Backend", result.get("backend", "slurm")),
             ("Execution", scheduler_state),
+            ("Ran", _ran(scheduler)),
             ("Logs", len(result.get("logs", []))),
             ("Metrics", result.get("metrics_file")),
             ("Missing", ", ".join(missing) if missing else "none"),
         ],
         next_steps=[shlex.join(["expctl", "report", experiment_id])],
     )
+
+
+def _plural(count: int, noun: str) -> str:
+    return f"{count} {noun}{'s' if count != 1 else ''}"
+
+
+# More requests than this are listed by title only.
+RUN_PLAN_DETAILS = 6
+RUN_NOTE_LENGTH = 300
+
+
+def _render_run_request(experiment_id: str, request: dict[str, Any]) -> list[str]:
+    """What somebody who runs a request for another person has to know first."""
+    backend, execution = _execution_table(request)
+    code = request["code"]
+    facts = [
+        f"{execution['script']} ({backend})",
+        *(
+            f"up to {_plural(execution[key], noun)}"
+            for key, noun in (("max_concurrent_nodes", "node"), ("gpus", "GPU"))
+            if key in execution
+        ),
+        f"code {code['branch']} @ {code['commit'][:10]}",
+    ]
+    lines = [
+        f"{experiment_id}  {_safe_list_cell(request['title'])}",
+        f"  {_safe_list_cell(', '.join(facts))}",
+    ]
+    notes = request.get("notes", {})
+    cut = False
+    for name, value in notes.items():
+        if name == "requirements" or not isinstance(value, str) or not value.strip():
+            continue  # submitting checks the requirements
+        note = _safe_list_cell(value)
+        if len(note) > RUN_NOTE_LENGTH:
+            note, cut = f"{note[:RUN_NOTE_LENGTH].rstrip()} ...", True
+        lines.extend(
+            textwrap.wrap(
+                f"{name}: {note}",
+                max(40, min(100, shutil.get_terminal_size().columns - 2)),
+                initial_indent="  ",
+                subsequent_indent="    ",
+            )
+        )
+    if cut:
+        lines.append(f"  The whole notes: expctl show {experiment_id}")
+    return lines
+
+
+def _render_run_plan(plan: dict[str, Any], *, target: str | None) -> str:
+    """Describe what `run` is about to do; `target` is where results are pushed."""
+    blocks: list[str] = []
+    if submit := plan["submit"]:
+        blocks.append(f"TO SUBMIT ({len(submit)})")
+        if len(submit) > RUN_PLAN_DETAILS:
+            rows = [
+                (str(number), item["experiment_id"], item["request"]["title"])
+                for number, item in enumerate(submit, 1)
+            ]
+            blocks.append(_render_table(("#", "EXPERIMENT ID", "TITLE"), rows))
+        else:
+            for number, item in enumerate(submit, 1):
+                text = "\n".join(
+                    _render_run_request(item["experiment_id"], item["request"])
+                )
+                # The numbers are for the answer to the question that follows.
+                blocks.append(f"{number}. {text}" if len(submit) > 1 else text)
+    if follow := plan["follow"]:
+        rows = [(item["experiment_id"], item["job_id"]) for item in follow]
+        blocks.append(
+            "SUBMITTED BEFORE, TO COLLECT\n"
+            + _render_table(("EXPERIMENT ID", "JOB ID"), rows)
+        )
+    if refused := plan["refused"]:
+        rows = [(item["experiment_id"], item["error"]) for item in refused]
+        blocks.append("CANNOT RUN\n" + _render_table(("EXPERIMENT ID", "WHY"), rows))
+    if plan["elsewhere"]:
+        blocks.append(
+            "Not for this host: "
+            + ", ".join(
+                f"{_plural(count, 'experiment')} to be handled {place}"
+                for place, count in plan["elsewhere"].items()
+            )
+        )
+    if not submit and not follow:
+        blocks.append("No request to submit here, and no job to collect.")
+    elif target:
+        blocks.append(
+            f"Receipts, logs, and metrics are pushed to {target} as soon as they "
+            "exist.\nNobody reads the logs before that; --no-push keeps them here."
+        )
+    return "\n\n".join(blocks)
+
+
+def _render_run_result(result: dict[str, Any], *, target: str | None) -> str:
+    rows = [
+        (item["experiment_id"], item["state"], _ran(item) or "")
+        for item in result["collected"]
+    ]
+    blocks = []
+    if rows:
+        blocks.append(_render_table(("EXPERIMENT ID", "RESULT", "RAN"), rows))
+    if result["failed"]:
+        failed = [(item["experiment_id"], item["error"]) for item in result["failed"]]
+        blocks.append(_render_table(("EXPERIMENT ID", "ERROR"), failed))
+    if not result["collected"]:
+        blocks.append("No results were collected.")
+    elif result["pushed"]:
+        blocks.append(f"Done. The results are on {target}.")
+    elif target:
+        blocks.append("The results are here, but not pushed. Try again: expctl run")
+    else:
+        blocks.append("Done. The results are here; commit and push them yourself.")
+    return "\n\n".join(blocks)
 
 
 def _render_collect_batch_result(
@@ -6960,6 +7571,8 @@ def _receipt_state(repo: Path, config: Config, experiment_id: str) -> dict[str, 
     ):
         if isinstance(receipt.get(key), str) and receipt[key]:
             state[key] = receipt[key]
+    if problem := _lookup(receipt, ("collection_error", "error")):
+        state["problem"] = str(problem)
     return state
 
 
@@ -7438,6 +8051,33 @@ def _elapsed(since: dt.datetime) -> str:
     return f"{hours} h" if hours < 48 else f"{hours // 24} days"
 
 
+def _duration(seconds: float) -> str:
+    minutes = int(seconds) // 60
+    if minutes < 1:
+        return f"{max(0, int(seconds))} s"
+    hours, minutes = divmod(minutes, 60)
+    if not hours:
+        return f"{minutes} min"
+    if hours < 48:
+        return f"{hours} h {minutes} min" if minutes else f"{hours} h"
+    days, hours = divmod(hours, 24)
+    return f"{days} days {hours} h" if hours else f"{days} days"
+
+
+def _ran(execution: object) -> str | None:
+    """How long a job took, if its accounting says when it began and ended."""
+    if not isinstance(execution, dict):
+        return None
+    try:
+        started, finished = (
+            dt.datetime.fromisoformat(execution[key])
+            for key in ("started_at", "finished_at")
+        )
+        return _duration((finished - started).total_seconds())
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
 def _submission_note(state: dict[str, Any]) -> str:
     """Who submitted a job and how long ago, as far as its receipt says."""
     job_id, who = state.get("job_id", "unknown"), state.get("submitted_by")
@@ -7504,6 +8144,11 @@ def _overview_step(
         # This host cannot tell whether the job has finished, so point to
         # where `status` can, and where `collect` will have to run.
         state = _stored_request_state(repo, config, experiment_id)
+        if "problem" in state:
+            return "elsewhere", (
+                f"Job {state.get('job_id', 'unknown')} ended, but its results could "
+                f"not be collected on {place}: {state['problem']}"
+            )
         return "elsewhere", f"{_submission_note(state)}; check it on {place}"
     states = {_slurm_state_name(part) for part in status.split(",")}
     if None in states or folded in {"submitted", "cancel_requested"}:
@@ -7541,6 +8186,9 @@ def _receipt_facts(receipt: dict[str, Any]) -> dict[str, str]:
         "host": receipt.get("hostname"),
         "collected_at": _lookup(receipt, ("collection", "collected_at")),
         "execution": _lookup(receipt, ("collection", "scheduler", "state")),
+        "started_at": _lookup(receipt, ("collection", "scheduler", "started_at")),
+        "finished_at": _lookup(receipt, ("collection", "scheduler", "finished_at")),
+        "problem": _lookup(receipt, ("collection_error", "error")),
     }
     return {key: fact for key, fact in facts.items() if fact and isinstance(fact, str)}
 
@@ -7549,8 +8197,8 @@ def overview(repo: Path, config: Config) -> dict[str, Any]:
     """List every experiment that is not finished yet with its next action.
 
     States are refreshed exactly as `list` refreshes them. Rows are ordered by
-    lifecycle stage, oldest ID first within a stage, and a stage with several
-    rows also gets the `--all` command that handles them together.
+    lifecycle stage, oldest ID first within a stage. `batch` has the command
+    that takes care of all the jobs on a host that can run them.
     """
     rows = list_requests(repo, config, sort_order="oldest")
     references = _short_references([row["id"] for row in rows])
@@ -7571,14 +8219,11 @@ def overview(repo: Path, config: Config) -> dict[str, Any]:
             experiments.append({**row, **facts, "stage": step[0], "next": step[1]})
     experiments.sort(key=lambda row: OVERVIEW_STAGES.index(row["stage"]))
     stages = Counter(row["stage"] for row in experiments)
-    batch = [
-        command
-        for stage, command in (
-            ("submit", "expctl submit --all"),
-            ("collect", "expctl collect --all"),
-        )
-        if stages[stage] > 1
-    ]
+    batch = (
+        ["expctl run"]
+        if stages["submit"] + stages["running"] + stages["collect"]
+        else []
+    )
     statuses = Counter(row["status"] for row in rows)
     return {
         "experiments": experiments,
@@ -7671,7 +8316,9 @@ def _render_overview(result: dict[str, Any]) -> str:
             "",
         ]
         if result["batch"]:
-            lines.append(f"All at once: {', '.join(result['batch'])}")
+            lines.append(
+                f"Submit, wait, collect, and push, all at once: {result['batch'][0]}"
+            )
         if finished:
             counts = ", ".join(f"{count} {name}" for name, count in finished.items())
             lines.append(
@@ -7760,9 +8407,10 @@ def _select_list_rows(
 # How `expctl --help` groups the subcommands. A command missing here is listed
 # under "Other" rather than hidden.
 COMMAND_GROUPS = (
-    ("Everyday, in order", ("new", "submit", "status", "collect", "report")),
-    ("Inspect", ("list", "show", "logs", "validate")),
-    ("Change, repeat, finish", ("set", "pin", "cancel", "rerun", "close", "clean")),
+    ("Everyday, in order", ("new", "run", "report")),
+    ("Run step by step", ("submit", "status", "logs", "cancel", "collect")),
+    ("Inspect", ("list", "show", "validate")),
+    ("Change, repeat, finish", ("set", "pin", "rerun", "close", "clean")),
     ("Set up", ("init", "doctor")),
 )
 
@@ -7824,8 +8472,8 @@ def _parser() -> argparse.ArgumentParser:
         epilog=(
             "An ID argument naming an existing request may be shortened to its "
             "short name or any part that matches one request; @ names the newest. "
-            "validate, submit, status, collect, pin, and close take several IDs "
-            "and quoted patterns such as 'lr-*'."
+            "run, validate, submit, status, collect, pin, and close take several "
+            "IDs and quoted patterns such as 'lr-*'."
         ),
     )
     parser.add_argument("--version", action="version", version=f"expctl {__version__}")
@@ -8028,6 +8676,37 @@ def _parser() -> argparse.ArgumentParser:
         "--json",
         action="store_true",
         help="print the request as JSON even in an interactive terminal",
+    )
+
+    run = subparsers.add_parser(
+        "run",
+        help="pull, submit the requests, wait, collect, and push the results",
+        description=(
+            "Do everything that running experiments for somebody takes: pull, show "
+            "the requests and ask before submitting them, push the receipts, wait "
+            "for the jobs, and collect and push each result as soon as its job has "
+            "ended. Start it again after an interruption and it continues."
+        ),
+    )
+    _add_experiment_ids(run, "run (default: all that this host can run)")
+    run.add_argument(
+        "-y", "--yes", action="store_true", help="submit without asking first"
+    )
+    run.add_argument(
+        "--backend",
+        choices=("slurm", "local"),
+        help="as in submit; --backend local runs [slurm] requests on this host",
+    )
+    run.add_argument(
+        "--allow-login-node", action="store_true", help="as in submit, for local jobs"
+    )
+    run.add_argument(
+        "--no-push",
+        action="store_true",
+        help="keep receipts and results in this checkout instead of pushing them",
+    )
+    run.add_argument(
+        "--json", action="store_true", help="emit JSON even in an interactive terminal"
     )
 
     submit = subparsers.add_parser(
@@ -8308,6 +8987,100 @@ def _watch_status_rows(
         time.sleep(interval)
 
 
+def _choose_requests(waiting: list[str]) -> list[str]:
+    """Ask which requests to submit: all, none, or some by their numbers."""
+    many = len(waiting) > 1
+    question = (
+        f"Submit all {len(waiting)} experiments? [y/N, or numbers to pick some] "
+        if many
+        else "Submit 1 experiment? [y/N] "
+    )
+    print(f"\n{question}", end="", file=sys.stderr, flush=True)
+    answer = sys.stdin.readline().strip().casefold()
+    if answer in {"y", "yes"}:
+        return waiting
+    numbers = answer.replace(",", " ").split() if many else []
+    known = {str(number): name for number, name in enumerate(waiting, 1)}
+    if numbers and known.keys() >= set(numbers):
+        return [name for number, name in known.items() if number in numbers]
+    print(
+        "Nothing was submitted."
+        + (
+            f" Answer y for all, or numbers from 1 to {len(waiting)}."
+            if many and answer not in {"", "n", "no"}
+            else ""
+        ),
+        file=sys.stderr,
+    )
+    return []
+
+
+def _run_command(repo: Path, args: argparse.Namespace) -> int:
+    if fcntl is None:
+        raise ExpctlError(
+            "expctl run works on the Linux host that runs the jobs, not on this one"
+        )
+    keep = "Or keep the results in this checkout with --no-push"
+    upstream = None
+    try:
+        upstream = _upstream(repo)
+    except ExpctlError as exc:
+        if not args.no_push:
+            raise ExpctlError(f"{exc}\n{keep}") from exc
+    if upstream is not None:
+        # First of all, because it brings the requests and the receipts of others.
+        _update_checkout(repo, upstream)
+        if not args.no_push:
+            try:
+                _check_push(repo, upstream)
+            except ExpctlError as exc:
+                raise ExpctlError(f"{exc}\n{keep}") from exc
+    config = load_config(repo)
+    plan = plan_run(
+        repo,
+        config,
+        args.experiment_ids,
+        backend=args.backend,
+        allow_login_node=args.allow_login_node,
+    )
+    target = upstream.name if upstream is not None and not args.no_push else None
+    for note in plan["notes"]:
+        print(f"expctl: {note}", file=sys.stderr)
+    print(_stdout_safe(_render_run_plan(plan, target=target)), file=sys.stderr)
+    waiting = [item["experiment_id"] for item in plan["submit"]]
+    following = [item["experiment_id"] for item in plan["follow"]]
+    if waiting and not args.yes:
+        if not sys.stdin.isatty():
+            raise ExpctlError("nothing was submitted; confirm with expctl run --yes")
+        waiting = _choose_requests(waiting)
+        if not waiting:
+            return 1
+        if upstream is not None:
+            # Somebody else may have submitted one while the question was open.
+            _update_checkout(repo, upstream)
+    if waiting or following:
+        print(file=sys.stderr)
+        result = ExperimentRun(
+            repo,
+            config,
+            waiting=waiting,
+            following=following,
+            push=target is not None,
+            backend=args.backend,
+            allow_login_node=args.allow_login_node,
+        ).finish()
+        result["failed"] = [*plan["refused"], *result["failed"]]
+        _print_command_result(
+            result,
+            "\n" + _render_run_result(result, target=target),
+            force_json=args.json,
+        )
+        if target is not None and not result["pushed"]:
+            return 2
+        return 2 if result["failed"] else 0
+    return 2 if plan["refused"] else 0
+
+
 def _finish_batch(args: argparse.Namespace, result: dict[str, Any], what: str) -> int:
     """Report the failures of a command that handled several requests."""
     if not result["failed"]:
@@ -8349,6 +9122,15 @@ def main(argv: list[str] | None = None) -> int:
             elif required_backend == "local":
                 ready = bool(result.get("local_ready", result["cluster_ready"]))
             return 0 if ready else 1
+        if args.command == "run":
+            try:
+                return _run_command(repo, args)
+            except KeyboardInterrupt:
+                print(
+                    "\nStopped. Submitted jobs go on; expctl run continues from here.",
+                    file=sys.stderr,
+                )
+                return 130
         config = load_config(repo)
         if args.command is None:
             result = overview(repo, config)

@@ -26,7 +26,7 @@
   "cmd.reopen": "Reopen",
   "cmd.copyId": "Copy ID",
   "cmd.edit": "Edit…",
-  "cmd.copyCommands": "Copy Commands for the Runner",
+  "cmd.copyCommands": "Copy the Command for the Runner",
   "cmd.saveReport": "Save Conclusion and Push",
   "cmd.editReport": "Open Report in Editor",
   "cmd.showAll": "Show All"
