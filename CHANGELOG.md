@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.17.0 — 2026-12-22
 
 - Added `expctl run`, the one command that somebody needs who runs experiments for
   others. It pulls, shows the requests that this host can run and asks which of them
