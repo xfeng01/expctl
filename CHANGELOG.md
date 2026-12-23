@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.18.0 — 2026-12-22
 
 - `expctl run` removes the worktree of a job that succeeded, once its results are
   pushed. Failed jobs keep theirs, so that somebody can look at them.
