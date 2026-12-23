@@ -6,6 +6,8 @@
   runner does, and common questions. Everything else moved to a reference in
   [English](docs/reference.md) and [Chinese](docs/reference.zh.md). The HTML version
   of the guide is gone.
+- The icon of the VS Code extension in the activity bar is called *expctl* instead of
+  *Experiments*, so that it can be found by the name of the extension.
 
 ## 0.17.0 — 2026-12-22
 

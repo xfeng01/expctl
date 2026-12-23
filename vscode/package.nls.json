@@ -1,6 +1,6 @@
 {
   "description": "Hand experiments to somebody else: check and push the requests, and read the results when they come back.",
-  "container": "Experiments",
+  "container": "expctl",
   "view": "Experiments",
   "welcome.missing": "The expctl command was not found.\n[How to Install It](https://github.com/xfeng01/expctl#install)\n[Set Its Path](command:workbench.action.openSettings?%5B%22expctl.path%22%5D)\n[Try Again](command:expctl.refresh)",
   "welcome.failed": "expctl could not list the experiments.\n[Show Output](command:expctl.showOutput)\n[Try Again](command:expctl.refresh)",

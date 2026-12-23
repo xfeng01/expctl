@@ -1,6 +1,6 @@
 {
   "description": "把实验交给别人跑：过目请求、推送，等结果推回来直接看。",
-  "container": "实验",
+  "container": "expctl",
   "view": "实验",
   "welcome.missing": "没有找到 expctl 命令。\n[安装方法](https://github.com/xfeng01/expctl#install)\n[设置路径](command:workbench.action.openSettings?%5B%22expctl.path%22%5D)\n[重试](command:expctl.refresh)",
   "welcome.failed": "expctl 无法列出实验。\n[查看输出](command:expctl.showOutput)\n[重试](command:expctl.refresh)",
